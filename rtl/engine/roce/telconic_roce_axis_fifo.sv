@@ -5,6 +5,10 @@
  * Replaces the vendor axis_data_fifo IP instances of the original RoCE stack
  * with the same port names (single clock, active-low reset). tkeep/tlast are
  * optional: unconnected inputs default to all ones / one.
+ *
+ * FIFOs of BRAM_MIN_DEPTH entries or more use block RAM, smaller ones LUT RAM.
+ * (The 512-entry x 577-bit retransmission data FIFOs would otherwise take
+ * about 300 kbit of LUT RAM each.)
  */
 
 `resetall
@@ -13,7 +17,8 @@
 
 module telconic_roce_axis_fifo #(
     parameter int DATA_BYTES = 64,
-    parameter int DEPTH = 32
+    parameter int DEPTH = 32,
+    parameter int BRAM_MIN_DEPTH = 128
 )
 (
     input  wire logic                    s_axis_aclk,
@@ -38,7 +43,8 @@ wire [W-1:0] m_data;
 
 telconic_sync_fifo #(
     .WIDTH(W),
-    .DEPTH(DEPTH)
+    .DEPTH(DEPTH),
+    .RAM_STYLE(DEPTH >= BRAM_MIN_DEPTH ? "block" : "distributed")
 )
 fifo_inst (
     .clk(s_axis_aclk),
