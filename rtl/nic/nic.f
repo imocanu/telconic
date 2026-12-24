@@ -3,6 +3,7 @@ telconic_nic_core.sv
 telconic_nic_cpl_wr.sv
 telconic_nic_desc_rd.sv
 telconic_nic_dp_mgr.sv
+telconic_nic_drop_cnt.sv
 telconic_nic_port.sv
 telconic_nic_queue_state.sv
 telconic_nic_rx.sv

@@ -56,7 +56,12 @@ module telconic_nic_tx #(
     telconic_axis_if.snk               s_axis_desc,
     telconic_axis_if.src               tx_data,
     telconic_axis_if.snk               tx_cpl,
-    telconic_axis_if.src               m_axis_cpl
+    telconic_axis_if.src               m_axis_cpl,
+
+    /*
+     * Status, one-cycle pulse
+     */
+    output wire logic              stat_oversize
 );
 
 localparam RAM_ADDR_W = 16;
@@ -122,6 +127,10 @@ logic [SLOT_AW+1-1:0] slot_rsvd_cnt_reg = '0;
 logic [SLOT_AW+1-1:0] desc_req_cnt_reg = '0;
 // last descriptor request failed; poll with one request at a time
 logic desc_poll_reg = 1'b1;
+
+logic stat_oversize_reg = 1'b0;
+
+assign stat_oversize = stat_oversize_reg;
 
 logic desc_req_start;
 logic desc_done;
@@ -259,6 +268,8 @@ always_ff @(posedge clk) begin
     desc_req_cnt_reg <= desc_req_cnt_reg + (SLOT_AW+1)'(desc_req_start) - (SLOT_AW+1)'(desc_done);
     slot_rsvd_cnt_reg <= slot_rsvd_cnt_reg + (SLOT_AW+1)'(desc_req_start) - (SLOT_AW+1)'(desc_error) - (SLOT_AW+1)'(slot_finish);
 
+    stat_oversize_reg <= desc_done && !desc_error && s_axis_desc.tdata[47:32] > 16'(SLOT_SIZE);
+
     // store descriptors; a failed request does not use a slot
     if (desc_done) begin
         desc_poll_reg <= desc_error;
@@ -330,6 +341,7 @@ always_ff @(posedge clk) begin
         slot_rsvd_cnt_reg <= '0;
         desc_req_cnt_reg <= '0;
         desc_poll_reg <= 1'b1;
+        stat_oversize_reg <= 1'b0;
 
         m_axis_desc_req_tvalid_reg <= 1'b0;
         s_axis_desc.tready <= 1'b0;

@@ -68,7 +68,13 @@ module telconic_nic_cpl_wr #(
     /*
      * Event output
      */
-    telconic_axis_if.src          m_axis_event
+    telconic_axis_if.src          m_axis_event,
+
+    /*
+     * Status, one-cycle pulses: entry lost, queue full or disabled
+     */
+    output wire logic         stat_cpl_drop,
+    output wire logic         stat_event_drop
 );
 
 localparam DMA_ADDR_W = dma_wr_desc_req.DST_ADDR_W;
@@ -175,9 +181,16 @@ wire [SLOT_AW-1:0] slot_finish_idx = slot_finish_ptr_reg[SLOT_AW-1:0];
 
 logic [SLOT_CNT-1:0] slot_done_reg = '0;
 logic [SLOT_CNT-1:0] slot_drop_reg = '0;
+logic [SLOT_CNT-1:0] slot_event_reg = '0;
 logic [SLOT_CNT-1:0] slot_phase_tag_reg = '0;
 logic [126:0] slot_data_reg[SLOT_CNT] = '{default: '0};
 logic [CQN_W-1:0] slot_qn_reg[SLOT_CNT] = '{default: '0};
+
+logic stat_cpl_drop_reg = 1'b0;
+logic stat_event_drop_reg = 1'b0;
+
+assign stat_cpl_drop = stat_cpl_drop_reg;
+assign stat_event_drop = stat_event_drop_reg;
 
 wire slot_avail = (slot_start_ptr_reg ^ slot_finish_ptr_reg) != {1'b1, {SLOT_AW{1'b0}}};
 
@@ -224,6 +237,7 @@ always_ff @(posedge clk) begin
             slot_qn_reg[slot_start_idx] <= s_axis_event.tdest;
             cq_req_cqn_reg <= s_axis_event.tdest;
             cq_req_qtype_reg <= QTYPE_EQ;
+            slot_event_reg[slot_start_idx] <= 1'b1;
             cq_req_valid_reg <= 1'b1;
             s_axis_event.tready <= 1'b1;
             slot_start_ptr_reg <= slot_start_ptr_reg + 1;
@@ -232,6 +246,7 @@ always_ff @(posedge clk) begin
             slot_qn_reg[slot_start_idx] <= s_axis_cpl.tdest;
             cq_req_cqn_reg <= s_axis_cpl.tdest;
             cq_req_qtype_reg <= QTYPE_CQ;
+            slot_event_reg[slot_start_idx] <= 1'b0;
             cq_req_valid_reg <= 1'b1;
             s_axis_cpl.tready <= 1'b1;
             slot_start_ptr_reg <= slot_start_ptr_reg + 1;
@@ -241,6 +256,9 @@ always_ff @(posedge clk) begin
         slot_done_reg[slot_start_idx] <= 1'b0;
         slot_drop_reg[slot_start_idx] <= 1'b0;
     end
+
+    stat_cpl_drop_reg <= 1'b0;
+    stat_event_drop_reg <= 1'b0;
 
     // write entry to host
     if (cq_rsp_valid && cq_rsp_ready_reg) begin
@@ -254,6 +272,8 @@ always_ff @(posedge clk) begin
         slot_phase_tag_reg[cq_rsp_tag] <= cq_rsp_phase_tag;
         // queue full or disabled, drop completion
         slot_drop_reg[cq_rsp_tag] <= cq_rsp_error;
+        stat_cpl_drop_reg <= cq_rsp_error && !slot_event_reg[cq_rsp_tag];
+        stat_event_drop_reg <= cq_rsp_error && slot_event_reg[cq_rsp_tag];
     end
 
     if (dma_wr_desc_sts.sts_valid) begin
@@ -276,6 +296,8 @@ always_ff @(posedge clk) begin
         slot_finish_ptr_reg <= '0;
         slot_done_reg <= '0;
         slot_drop_reg <= '0;
+        stat_cpl_drop_reg <= 1'b0;
+        stat_event_drop_reg <= 1'b0;
 
         s_axis_cpl.tready <= 1'b0;
         s_axis_event.tready <= 1'b0;
