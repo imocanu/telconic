@@ -65,7 +65,8 @@ module telconic_pcie_us #(
     parameter int RDMA_PORT = 0,
     parameter int NEIGH_N = 8,
     parameter int RT_SLOT_W = 6,
-    parameter int CC_W = 4
+    parameter int CC_W = 4,
+    parameter int RDMA_IRQ = 31
 )
 (
     /*
@@ -599,7 +600,8 @@ telconic #(
     .RDMA_PORT(RDMA_PORT),
     .NEIGH_N(NEIGH_N),
     .RT_SLOT_W(RT_SLOT_W),
-    .CC_W(CC_W)
+    .CC_W(CC_W),
+    .RDMA_IRQ(RDMA_IRQ)
 )
 telconic_inst (
     .clk(pcie_clk),

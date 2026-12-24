@@ -59,7 +59,12 @@ module telconic_rdma #(
 
     input  wire logic                 stat_rx_roce_pkt,
     input  wire logic                 stat_tx_roce_pkt,
-    input  wire logic                 stat_tx_neigh_miss
+    input  wire logic                 stat_tx_neigh_miss,
+
+    /*
+     * Interrupt: one-cycle pulse per CQ notification
+     */
+    output wire logic                 cq_irq
 );
 
 import telconic_pkg::*;
@@ -137,6 +142,7 @@ regs_inst (
     .neigh(neigh),
     .mr(mr),
     .mr_enforce(mr_enforce),
+    .cq_irq(cq_irq),
 
     .m_qp_ctx(qp_ctx),
     .m_qp_ctx_valid(qp_ctx_valid),

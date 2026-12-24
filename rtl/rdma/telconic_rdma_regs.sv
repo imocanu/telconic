@@ -10,7 +10,7 @@
  *                             [9] IPv6, [10] VLAN, [11] DCQCN,
  *                             [15:12] log2(CC QPs), [31:16] QPs covered by the
  *                             retransmission buffer
- *   0x000C  CAPS2         RO  [7:0] memory region entries
+ *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt
  *   0x0010  CTRL          RW  [0] RoCEv2 over IPv4 enable, [1] RoCEv2 over IPv6 enable
  *   0x0014  LOCAL_IP      RW  a.b.c.d as 0xaabbccdd
  *   0x0018  LOCAL_MAC_LO  RW  MAC bits [31:0]
@@ -28,6 +28,12 @@
  *                             [21:16] CNP DSCP
  *   0x0048  MR_CTRL       RW  [0] enforce memory regions (0: engine addresses are
  *                             DMA addresses, as before)
+ *   0x004C  CQ_IRQ        RW  [0] enable; write 1 to [1] to arm. An armed, enabled
+ *                             CQ raises one interrupt as soon as it holds an entry,
+ *                             then disarms. Read: [0] enable, [1] armed.
+ *                             Typical driver loop: arm, drain CQ_POP until
+ *                             CQ_COUNT is 0, re-arm (entries that arrived in
+ *                             between fire immediately).
  *
  *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
@@ -92,6 +98,11 @@ module telconic_rdma_regs #(
     output telconic_pkg::neigh_t      neigh[NEIGH_N],
     output telconic_pkg::mr_t         mr[N_MR],
     output wire logic                 mr_enforce,
+
+    /*
+     * Interrupt: one-cycle pulse per CQ notification
+     */
+    output wire logic                 cq_irq,
 
     /*
      * Engine control
@@ -181,6 +192,9 @@ logic [31:0] sq_stage_reg[SQ_WORDS];
 neigh_t neigh_reg[NEIGH_N];
 mr_t    mr_reg[N_MR];
 logic   mr_enforce_reg = 1'b0;
+logic   cq_irq_en_reg = 1'b0;
+logic   cq_irq_armed_reg = 1'b0;
+logic   cq_irq_reg = 1'b0;
 
 logic qp_ctx_push_reg = 1'b0;
 logic qp_conn_push_reg = 1'b0;
@@ -200,6 +214,7 @@ for (genvar n = 0; n < N_MR; n++) begin : mr_out
 end
 
 assign mr_enforce = mr_enforce_reg;
+assign cq_irq = cq_irq_reg;
 
 logic [QP_CTX_WORDS*32-1:0]  qp_ctx_flat;
 logic [QP_CONN_WORDS*32-1:0] qp_conn_flat;
@@ -348,6 +363,13 @@ always_ff @(posedge clk) begin
     qp_conn_push_reg <= 1'b0;
     sq_push_reg <= 1'b0;
     cq_pop_reg <= 1'b0;
+    cq_irq_reg <= 1'b0;
+
+    // CQ interrupt: fire once when armed and the CQ is not empty
+    if (cq_irq_en_reg && cq_irq_armed_reg && cq_fifo_m_valid) begin
+        cq_irq_reg <= 1'b1;
+        cq_irq_armed_reg <= 1'b0;
+    end
 
     if (qp_ctx_push_reg && !qp_ctx_fifo_s_ready) overflow_reg <= 1'b1;
     if (qp_conn_push_reg && !qp_conn_fifo_s_ready) overflow_reg <= 1'b1;
@@ -385,6 +407,10 @@ always_ff @(posedge clk) begin
                 cc_cfg_reg.cnp_dscp <= wdata[21:16];
             end
             16'h0048: mr_enforce_reg <= wdata[0];
+            16'h004C: begin
+                cq_irq_en_reg <= wdata[0];
+                if (wdata[1]) cq_irq_armed_reg <= 1'b1;
+            end
             16'h0118: qp_ctx_push_reg <= 1'b1;
             16'h0158: qp_conn_push_reg <= 1'b1;
             16'h021C: sq_push_reg <= 1'b1;
@@ -454,8 +480,9 @@ always_ff @(posedge clk) begin
             16'h0000: s_axil_rdata_reg <= 32'h54434E01;
             16'h0004: s_axil_rdata_reg <= 32'h00020000;
             16'h0008: s_axil_rdata_reg <= caps;
-            16'h000C: s_axil_rdata_reg <= {24'd0, 8'(N_MR)};
+            16'h000C: s_axil_rdata_reg <= {23'd0, 1'b1, 8'(N_MR)};
             16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
+            16'h004C: s_axil_rdata_reg <= {30'd0, cq_irq_armed_reg, cq_irq_en_reg};
             16'h0010: s_axil_rdata_reg <= {30'd0, net_cfg_reg.ipv6_en, net_cfg_reg.ipv4_en};
             16'h0014: s_axil_rdata_reg <= net_cfg_reg.local_ip;
             16'h0018: s_axil_rdata_reg <= net_cfg_reg.local_mac[31:0];
@@ -564,6 +591,9 @@ always_ff @(posedge clk) begin
         end
 
         mr_enforce_reg <= 1'b0;
+        cq_irq_en_reg <= 1'b0;
+        cq_irq_armed_reg <= 1'b0;
+        cq_irq_reg <= 1'b0;
         for (int n = 0; n < N_MR; n++) begin
             mr_reg[n].valid <= 1'b0;
         end

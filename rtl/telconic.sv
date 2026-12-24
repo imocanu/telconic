@@ -70,7 +70,10 @@ module telconic #(
     // retransmission buffer: 2**RT_SLOT_W slots of PMTU bytes (16 per QP)
     parameter int RT_SLOT_W = 6,
     // DCQCN congestion control state for 2**CC_W QPs
-    parameter int CC_W = 4
+    parameter int CC_W = 4,
+    // interrupt number used for RDMA completions (shared MSI vector space
+    // with the NIC core; pick one the core's event queues do not use)
+    parameter int RDMA_IRQ = 31
 )
 (
     input  wire logic              clk,
@@ -149,6 +152,11 @@ localparam RAM_SEL_W = dma_ram_wr.SEL_W;
 localparam NET_W = telconic_pkg::NET_W;
 
 localparam SYS_CLK_CYC_PER_US = (1000*SYS_CLK_PER_NS_DEN+SYS_CLK_PER_NS_NUM-1)/SYS_CLK_PER_NS_NUM;
+
+localparam IRQN_W = m_axis_irq.DATA_W;
+
+if (RDMA_IRQ < 0 || RDMA_IRQ >= 2**IRQN_W)
+    $fatal(0, "Error: RDMA_IRQ out of range (instance %m)");
 
 if (RDMA_PORT >= PORTS)
     $fatal(0, "Error: RDMA_PORT out of range (instance %m)");
@@ -355,6 +363,59 @@ for (genvar p = 0; p < PORTS; p = p + 1) begin : port
 end
 
 // ---------------------------------------------------------------------------
+// Interrupts: NIC core and RDMA completions share the IRQ stream
+// ---------------------------------------------------------------------------
+
+telconic_axis_if #(
+    .DATA_W(IRQN_W),
+    .KEEP_EN(0),
+    .KEEP_W(1)
+) core_axis_irq(), irq_in[2]();
+
+logic rdma_cq_irq;
+logic rdma_irq_pending_reg = 1'b0;
+
+always_ff @(posedge clk) begin
+    if (irq_in[1].tvalid && irq_in[1].tready) begin
+        rdma_irq_pending_reg <= 1'b0;
+    end
+    if (rdma_cq_irq) begin
+        rdma_irq_pending_reg <= 1'b1;
+    end
+    if (rst) begin
+        rdma_irq_pending_reg <= 1'b0;
+    end
+end
+
+telconic_axis_pass
+core_irq_pass_inst (
+    .s_axis(core_axis_irq),
+    .m_axis(irq_in[0])
+);
+
+assign irq_in[1].tdata  = IRQN_W'(RDMA_IRQ);
+assign irq_in[1].tkeep  = '1;
+assign irq_in[1].tstrb  = '1;
+assign irq_in[1].tid    = '0;
+assign irq_in[1].tdest  = '0;
+assign irq_in[1].tuser  = '0;
+assign irq_in[1].tlast  = 1'b1;
+assign irq_in[1].tvalid = rdma_irq_pending_reg;
+
+telconic_axis_arb_mux #(
+    .S_COUNT(2),
+    .UPDATE_TID(1'b0),
+    .ARB_ROUND_ROBIN(1'b1),
+    .ARB_LSB_HIGH_PRIO(1'b1)
+)
+irq_mux_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis(irq_in),
+    .m_axis(m_axis_irq)
+);
+
+// ---------------------------------------------------------------------------
 // NIC core (unchanged)
 // ---------------------------------------------------------------------------
 
@@ -399,7 +460,7 @@ core_inst (
     .dma_ram_wr(dma_ram_int[0]),
     .dma_ram_rd(dma_ram_int[0]),
 
-    .m_axis_irq(m_axis_irq),
+    .m_axis_irq(core_axis_irq),
 
     .m_axis_brd_ctrl_cmd(m_axis_brd_ctrl_cmd),
     .s_axis_brd_ctrl_rsp(s_axis_brd_ctrl_rsp),
@@ -492,7 +553,9 @@ rdma_inst (
 
     .stat_rx_roce_pkt(stat_rx_roce_pkt),
     .stat_tx_roce_pkt(stat_tx_roce_pkt),
-    .stat_tx_neigh_miss(stat_tx_neigh_miss)
+    .stat_tx_neigh_miss(stat_tx_neigh_miss),
+
+    .cq_irq(rdma_cq_irq)
 );
 
 endmodule
