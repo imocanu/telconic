@@ -14,6 +14,7 @@ design.
 - Memory region table with bounds check and address translation (`rtl/rdma/telconic_mr_xlate.sv`)
 - Completion queue interrupt
 - PFC pause generation from the RoCE RX FIFO level
+- Drop and error counters per NIC port and for the RoCE RX FIFO
 - Block RAM option for `telconic_sync_fifo`
 
 ## Features from other projects

@@ -74,6 +74,8 @@
  *     11 CE-marked rx   12 CNPs sent       13 CNPs received
  *     14 CNPs suppressed 15 pacer stall cycles
  *     16 MR read violations 17 MR write violations
+ *     18 rx RoCE FIFO overflows (frame dropped)
+ *     19 rx RoCE bad frames, e.g. FCS errors (frame dropped)
  */
 
 `resetall
@@ -140,6 +142,8 @@ module telconic_rdma_regs #(
      */
     input  wire logic                 engine_present,
     input  wire logic                 stat_rx_roce_pkt,
+    input  wire logic                 stat_rx_roce_overflow,
+    input  wire logic                 stat_rx_roce_bad_frame,
     input  wire logic                 stat_tx_roce_pkt,
     input  wire logic                 stat_tx_neigh_miss,
     input  wire logic [31:0]          stat_ibv_rx,
@@ -282,7 +286,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 18;
+localparam int CNT_N = 20;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -303,6 +307,8 @@ always_comb begin
     ev_inc[15] = stat_pacer_stall;
     ev_inc[16] = stat_mr_rd_violation;
     ev_inc[17] = stat_mr_wr_violation;
+    ev_inc[18] = stat_rx_roce_overflow;
+    ev_inc[19] = stat_rx_roce_bad_frame;
 end
 
 always_ff @(posedge clk) begin

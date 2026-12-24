@@ -70,6 +70,8 @@ module telconic_net_shim #(
      * Statistics (clk, one-cycle pulses)
      */
     output wire logic          stat_rx_roce_pkt,
+    output wire logic          stat_rx_roce_overflow,
+    output wire logic          stat_rx_roce_bad_frame,
     output wire logic          stat_tx_roce_pkt,
     output wire logic          stat_tx_neigh_miss,
 
@@ -164,8 +166,8 @@ rx_fifo_inst (
     .s_status_good_frame(),
     .m_status_depth(),
     .m_status_depth_commit(),
-    .m_status_overflow(),
-    .m_status_bad_frame(),
+    .m_status_overflow(stat_rx_roce_overflow),
+    .m_status_bad_frame(stat_rx_roce_bad_frame),
     .m_status_good_frame()
 );
 

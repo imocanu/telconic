@@ -319,6 +319,8 @@ telconic_pkg::net_cfg_t net_cfg;
 telconic_pkg::neigh_t   neigh[NEIGH_N];
 
 logic stat_rx_roce_pkt;
+logic stat_rx_roce_overflow;
+logic stat_rx_roce_bad_frame;
 logic stat_tx_roce_pkt;
 logic stat_tx_neigh_miss;
 
@@ -353,6 +355,8 @@ for (genvar p = 0; p < PORTS; p = p + 1) begin : port
             .neigh(neigh),
 
             .stat_rx_roce_pkt(stat_rx_roce_pkt),
+            .stat_rx_roce_overflow(stat_rx_roce_overflow),
+            .stat_rx_roce_bad_frame(stat_rx_roce_bad_frame),
             .stat_tx_roce_pkt(stat_tx_roce_pkt),
             .stat_tx_neigh_miss(stat_tx_neigh_miss),
 
@@ -561,6 +565,8 @@ rdma_inst (
     .neigh(neigh),
 
     .stat_rx_roce_pkt(stat_rx_roce_pkt),
+    .stat_rx_roce_overflow(stat_rx_roce_overflow),
+    .stat_rx_roce_bad_frame(stat_rx_roce_bad_frame),
     .stat_tx_roce_pkt(stat_tx_roce_pkt),
     .stat_tx_neigh_miss(stat_tx_neigh_miss),
 

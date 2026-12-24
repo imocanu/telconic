@@ -104,7 +104,7 @@ telconic_axil_if #(
     .RUSER_EN(s_axil_ctrl_wr.RUSER_EN),
     .RUSER_W(s_axil_ctrl_wr.RUSER_W)
 )
-axil_ctrl[2]();
+axil_ctrl[3]();
 
 telconic_axil_interconnect_1s #(
     .M_COUNT($size(axil_ctrl)),
@@ -315,6 +315,16 @@ wr_dma_mux_inst (
      */
     .client_ram_rd(dma_ram_rd_int)
 );
+
+// drop and error events
+logic stat_rx_overflow;
+logic stat_rx_bad_frame;
+logic stat_rx_no_desc;
+logic stat_rx_oversize;
+logic stat_rx_buf_short;
+logic stat_tx_oversize;
+logic stat_cpl_drop;
+logic stat_event_drop;
 
 // descriptor fetch
 telconic_axis_if #(
@@ -540,7 +550,44 @@ cpl_wr_inst (
     /*
      * Event output
      */
-    .m_axis_event(axis_event)
+    .m_axis_event(axis_event),
+
+    /*
+     * Status
+     */
+    .stat_cpl_drop(stat_cpl_drop),
+    .stat_event_drop(stat_event_drop)
+);
+
+// drop and error counters
+telconic_nic_drop_cnt #(
+    .CNT_N(10)
+)
+drop_cnt_inst (
+    .clk(clk),
+    .rst(rst),
+
+    /*
+     * Control register interface
+     */
+    .s_axil_wr(axil_ctrl[2]),
+    .s_axil_rd(axil_ctrl[2]),
+
+    /*
+     * Events
+     */
+    .inc({
+        dma_wr_desc_sts.sts_valid && dma_wr_desc_sts.sts_error != 0,
+        dma_rd_desc_sts.sts_valid && dma_rd_desc_sts.sts_error != 0,
+        stat_event_drop,
+        stat_cpl_drop,
+        stat_tx_oversize,
+        stat_rx_buf_short,
+        stat_rx_oversize,
+        stat_rx_no_desc,
+        stat_rx_bad_frame,
+        stat_rx_overflow
+    })
 );
 
 // TX path
@@ -684,7 +731,12 @@ tx_inst (
     .s_axis_desc(axis_desc_txrx[0]),
     .tx_data(mac_tx_int),
     .tx_cpl(mac_tx_cpl_int),
-    .m_axis_cpl(axis_cpl_txrx[0])
+    .m_axis_cpl(axis_cpl_txrx[0]),
+
+    /*
+     * Status
+     */
+    .stat_oversize(stat_tx_oversize)
 );
 
 // RX path
@@ -737,8 +789,8 @@ rx_fifo (
     .s_status_good_frame(),
     .m_status_depth(),
     .m_status_depth_commit(),
-    .m_status_overflow(),
-    .m_status_bad_frame(),
+    .m_status_overflow(stat_rx_overflow),
+    .m_status_bad_frame(stat_rx_bad_frame),
     .m_status_good_frame()
 );
 
@@ -770,7 +822,14 @@ rx_inst (
     .rx_queue(rx_queue_reg),
     .m_axis_desc_req(axis_desc_req_txrx[1]),
     .s_axis_desc(axis_desc_txrx[1]),
-    .m_axis_cpl(axis_cpl_txrx[1])
+    .m_axis_cpl(axis_cpl_txrx[1]),
+
+    /*
+     * Status
+     */
+    .stat_no_desc(stat_rx_no_desc),
+    .stat_oversize(stat_rx_oversize),
+    .stat_buf_short(stat_rx_buf_short)
 );
 
 endmodule

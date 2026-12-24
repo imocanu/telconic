@@ -55,7 +55,14 @@ module telconic_nic_rx #(
     input  wire logic [WQN_W-1:0]  rx_queue,
     telconic_axis_if.src               m_axis_desc_req,
     telconic_axis_if.snk               s_axis_desc,
-    telconic_axis_if.src               m_axis_cpl
+    telconic_axis_if.src               m_axis_cpl,
+
+    /*
+     * Status, one-cycle pulses
+     */
+    output wire logic              stat_no_desc,
+    output wire logic              stat_oversize,
+    output wire logic              stat_buf_short
 );
 
 localparam RAM_ADDR_W = 16;
@@ -119,6 +126,19 @@ logic [63:0] slot_addr_reg[SLOT_CNT] = '{default: '0};
 logic [15:0] slot_buf_len_reg[SLOT_CNT] = '{default: '0};
 logic [m_axis_cpl.DEST_W-1:0] slot_cqn_reg[SLOT_CNT] = '{default: '0};
 logic [95:0] slot_ts_reg[SLOT_CNT] = '{default: '0};
+
+// frames longer than SLOT_BEATS beats do not fit in a slot
+localparam SLOT_BEATS = SLOT_SIZE/rx_data.KEEP_W;
+
+logic [$clog2(SLOT_BEATS+1)-1:0] beat_cnt_reg = '0;
+
+logic stat_no_desc_reg = 1'b0;
+logic stat_oversize_reg = 1'b0;
+logic stat_buf_short_reg = 1'b0;
+
+assign stat_no_desc = stat_no_desc_reg;
+assign stat_oversize = stat_oversize_reg;
+assign stat_buf_short = stat_buf_short_reg;
 
 logic m_axis_desc_req_tvalid_reg = 1'b0;
 logic [WQN_W-1:0] m_axis_desc_req_tdest_reg = '0;
@@ -247,6 +267,20 @@ always_ff @(posedge clk) begin
     m_axis_cpl.tlast <= 1'b1;
     m_axis_cpl.tvalid <= m_axis_cpl.tvalid && !m_axis_cpl.tready;
 
+    stat_no_desc_reg <= 1'b0;
+    stat_oversize_reg <= 1'b0;
+    stat_buf_short_reg <= 1'b0;
+
+    // detect frames that the stream sink truncates
+    if (rx_data.tvalid && rx_data.tready) begin
+        if (rx_data.tlast) begin
+            beat_cnt_reg <= '0;
+            stat_oversize_reg <= beat_cnt_reg == SLOT_BEATS;
+        end else if (beat_cnt_reg != SLOT_BEATS) begin
+            beat_cnt_reg <= beat_cnt_reg + 1;
+        end
+    end
+
     // hand free buffers to the stream sink
     if ((slot_start_ptr_reg ^ slot_finish_ptr_reg) != {1'b1, {SLOT_AW{1'b0}}} && (!dma_desc.req_valid || dma_desc.req_ready)) begin
         dma_desc.req_dst_addr <= RAM_ADDR_W'({slot_start_idx, {CL_SLOT_SIZE{1'b0}}});
@@ -285,6 +319,7 @@ always_ff @(posedge clk) begin
         slot_buf_len_reg[slot_desc_idx] <= s_axis_desc.tdata[47:32];
         slot_cqn_reg[slot_desc_idx] <= s_axis_desc.tdest; // CQN
         slot_drop_reg[slot_desc_idx] <= s_axis_desc.tuser[0]; // failed to read desc
+        stat_no_desc_reg <= s_axis_desc.tuser[0];
 
         slot_desc_ptr_reg <= slot_desc_ptr_reg + 1;
     end
@@ -295,6 +330,7 @@ always_ff @(posedge clk) begin
         dma_wr_desc_req.req_dst_addr <= slot_addr_reg[slot_write_idx];
         if (slot_len_reg[slot_write_idx] > slot_buf_len_reg[slot_write_idx]) begin
             dma_wr_desc_req.req_len <= 20'(slot_buf_len_reg[slot_write_idx]);
+            stat_buf_short_reg <= !slot_drop_reg[slot_write_idx];
         end else begin
             dma_wr_desc_req.req_len <= 20'(slot_len_reg[slot_write_idx]);
         end
@@ -336,6 +372,10 @@ always_ff @(posedge clk) begin
         slot_ts_idx_reg <= '0;
         slot_done_reg <= '0;
         slot_drop_reg <= '0;
+        beat_cnt_reg <= '0;
+        stat_no_desc_reg <= 1'b0;
+        stat_oversize_reg <= 1'b0;
+        stat_buf_short_reg <= 1'b0;
 
         m_axis_desc_req_tvalid_reg <= 1'b0;
         s_axis_desc.tready <= 1'b0;

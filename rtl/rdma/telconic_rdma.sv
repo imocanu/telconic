@@ -58,6 +58,8 @@ module telconic_rdma #(
     output telconic_pkg::neigh_t      neigh[NEIGH_N],
 
     input  wire logic                 stat_rx_roce_pkt,
+    input  wire logic                 stat_rx_roce_overflow,
+    input  wire logic                 stat_rx_roce_bad_frame,
     input  wire logic                 stat_tx_roce_pkt,
     input  wire logic                 stat_tx_neigh_miss,
 
@@ -165,6 +167,8 @@ regs_inst (
 
     .engine_present(engine_present),
     .stat_rx_roce_pkt(stat_rx_roce_pkt),
+    .stat_rx_roce_overflow(stat_rx_roce_overflow),
+    .stat_rx_roce_bad_frame(stat_rx_roce_bad_frame),
     .stat_tx_roce_pkt(stat_tx_roce_pkt),
     .stat_tx_neigh_miss(stat_tx_neigh_miss),
     .stat_ibv_rx(stat_ibv_rx),
