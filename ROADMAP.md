@@ -14,6 +14,7 @@ design.
 - Memory region table with bounds check and address translation (`rtl/rdma/telconic_mr_xlate.sv`)
 - Completion queue interrupt
 - PFC pause generation from the RoCE RX FIFO level
+- Several packets (NIC) and DMA chunks (RDMA) in flight per direction
 - Drop and error counters per NIC port and for the RoCE RX FIFO
 - Block RAM option for `telconic_sync_fifo`
 
@@ -29,7 +30,6 @@ design.
 | Multi-tenancy, partial reconfiguration of user logic, multi-threading | [Coyote v2](https://arxiv.org/abs/2504.21538) | Large. Shell-level redesign. |
 | Compute in the RDMA data path (lookaside or streaming kernels) | RecoNIC, StRoM | Medium. Needs a user-logic port on the RDMA engine. |
 | Collective offload (allreduce, broadcast) over RDMA | ACCL / ACCL+ | Large. Depends on multiple QPs and DMA'd CQs. |
-| More than one DMA chunk in flight | Coyote | Medium. The main throughput limit today. |
 | Completion queues written to host memory by DMA | Coyote, ERNIC | Medium. Today CQ entries are read through registers. |
 | Delay-based congestion control (Swift/Timely style) or INT-based (HPCC) | Research NICs | Medium. Delay-based needs PTP timestamps. DCQCN stays the default. |
 | Selective retransmission instead of go-back-N | IRN research, UET | Medium. Changes the retransmission module. |

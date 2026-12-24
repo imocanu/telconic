@@ -109,6 +109,10 @@ sq_wqe_t  sq;
 logic     sq_valid, sq_ready;
 cqe_t     cq;
 logic     cq_valid, cq_ready;
+cqe_t     eng_cq;
+logic     eng_cq_valid, eng_cq_ready;
+
+logic [15:0] wr_recv_cnt, wr_done_cnt;
 
 cc_cfg_t  cc_cfg;
 
@@ -349,9 +353,30 @@ dma_client_inst (
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
 
+    .wr_recv_cnt(wr_recv_cnt),
+    .wr_done_cnt(wr_done_cnt),
+
     .stat_rd_err(stat_dma_rd_err),
     .stat_wr_err(stat_dma_wr_err),
     .stat_wr_trunc(stat_dma_wr_trunc)
+);
+
+// ---------------------------------------------------------------------------
+// Completions wait until the payload received before them is in host memory
+// ---------------------------------------------------------------------------
+
+telconic_cq_fence
+cq_fence_inst (
+    .clk(clk),
+    .rst(rst),
+    .wr_recv_cnt(wr_recv_cnt),
+    .wr_done_cnt(wr_done_cnt),
+    .s_cq(eng_cq),
+    .s_cq_valid(eng_cq_valid),
+    .s_cq_ready(eng_cq_ready),
+    .m_cq(cq),
+    .m_cq_valid(cq_valid),
+    .m_cq_ready(cq_ready)
 );
 
 // ---------------------------------------------------------------------------
@@ -438,9 +463,9 @@ engine_inst (
     .s_sq(sq),
     .s_sq_valid(sq_valid && (!sq_needs_fetch || fetch_fifo_s_ready)),
     .s_sq_ready(eng_sq_ready),
-    .m_cq(cq),
-    .m_cq_valid(cq_valid),
-    .m_cq_ready(cq_ready),
+    .m_cq(eng_cq),
+    .m_cq_valid(eng_cq_valid),
+    .m_cq_ready(eng_cq_ready),
 
     .s_axis_sq_data(axis_sq_data),
     .m_rd_req(eng_rd_req_raw),
