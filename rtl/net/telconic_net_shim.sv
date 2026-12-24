@@ -17,6 +17,9 @@
  * VLAN: RX accepts untagged and 802.1Q-tagged RoCE frames (optional VID
  * filter); TX tags RoCE frames when cfg.vlan_tx_en is set.
  * IPv6: RoCEv2 over IPv6 is classified, stripped and encapsulated the same way.
+ * PFC: with cfg.pfc_en, m_mac_tx_pfc_req requests a PFC pause for
+ * cfg.pfc_prio while the RoCE RX FIFO holds at least cfg.pfc_xoff bytes, and
+ * releases it at cfg.pfc_xon bytes or less (connect to the MAC's tx_pfc_req).
  */
 
 `resetall
@@ -68,7 +71,12 @@ module telconic_net_shim #(
      */
     output wire logic          stat_rx_roce_pkt,
     output wire logic          stat_tx_roce_pkt,
-    output wire logic          stat_tx_neigh_miss
+    output wire logic          stat_tx_neigh_miss,
+
+    /*
+     * PFC pause request to the MAC (mac_tx_clk), one bit per priority
+     */
+    output wire logic [7:0]    m_mac_tx_pfc_req
 );
 
 localparam int MAC_DATA_W = s_mac_axis_rx.DATA_W;
@@ -123,6 +131,8 @@ telconic_axis_if #(
     .USER_W(1)
 ) rx_roce_eth();
 
+wire [$clog2(ROCE_RX_FIFO_DEPTH):0] rx_roce_fifo_depth;
+
 telconic_axis_async_fifo_adapter #(
     .DEPTH(ROCE_RX_FIFO_DEPTH),
     .RAM_PIPELINE(2),
@@ -147,7 +157,7 @@ rx_fifo_inst (
     .m_pause_req(1'b0),
     .m_pause_ack(),
 
-    .s_status_depth(),
+    .s_status_depth(rx_roce_fifo_depth),
     .s_status_depth_commit(),
     .s_status_overflow(),
     .s_status_bad_frame(),
@@ -158,6 +168,44 @@ rx_fifo_inst (
     .m_status_bad_frame(),
     .m_status_good_frame()
 );
+
+// ---------------------------------------------------------------------------
+// PFC: pause the peer while the RoCE RX FIFO is filling (MAC RX clock),
+// with hysteresis between XOFF and XON; then cross to the MAC TX clock
+// ---------------------------------------------------------------------------
+
+logic pfc_xoff_reg = 1'b0;
+
+always_ff @(posedge mac_rx_clk) begin
+    if (!rx_cfg_sync_2_reg.pfc_en) begin
+        pfc_xoff_reg <= 1'b0;
+    end else if (32'(rx_roce_fifo_depth) >= 32'(rx_cfg_sync_2_reg.pfc_xoff)) begin
+        pfc_xoff_reg <= 1'b1;
+    end else if (32'(rx_roce_fifo_depth) <= 32'(rx_cfg_sync_2_reg.pfc_xon)) begin
+        pfc_xoff_reg <= 1'b0;
+    end
+
+    if (mac_rx_rst) begin
+        pfc_xoff_reg <= 1'b0;
+    end
+end
+
+wire [7:0] pfc_req_rx = pfc_xoff_reg ? 8'(1) << rx_cfg_sync_2_reg.pfc_prio : 8'd0;
+
+(* ASYNC_REG = "TRUE" *) logic [7:0] pfc_sync_1_reg = '0;
+(* ASYNC_REG = "TRUE" *) logic [7:0] pfc_sync_2_reg = '0;
+
+always_ff @(posedge mac_tx_clk) begin
+    pfc_sync_1_reg <= pfc_req_rx;
+    pfc_sync_2_reg <= pfc_sync_1_reg;
+
+    if (mac_tx_rst) begin
+        pfc_sync_1_reg <= '0;
+        pfc_sync_2_reg <= '0;
+    end
+end
+
+assign m_mac_tx_pfc_req = pfc_sync_2_reg;
 
 telconic_eth_strip
 eth_strip_inst (

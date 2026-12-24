@@ -134,7 +134,12 @@ module telconic #(
 
     input  wire logic              mac_rx_clk[PORTS],
     input  wire logic              mac_rx_rst[PORTS],
-    telconic_axis_if.snk               mac_axis_rx[PORTS]
+    telconic_axis_if.snk               mac_axis_rx[PORTS],
+
+    /*
+     * PFC pause requests (mac_tx_clk), connect to the MAC's tx_pfc_req
+     */
+    output wire logic [7:0]        mac_tx_pfc_req[PORTS]
 );
 
 localparam AXIL_ADDR_W = s_axil_ctrl_wr.ADDR_W;
@@ -349,7 +354,9 @@ for (genvar p = 0; p < PORTS; p = p + 1) begin : port
 
             .stat_rx_roce_pkt(stat_rx_roce_pkt),
             .stat_tx_roce_pkt(stat_tx_roce_pkt),
-            .stat_tx_neigh_miss(stat_tx_neigh_miss)
+            .stat_tx_neigh_miss(stat_tx_neigh_miss),
+
+            .m_mac_tx_pfc_req(mac_tx_pfc_req[p])
         );
 
     end else begin : pass
@@ -357,6 +364,8 @@ for (genvar p = 0; p < PORTS; p = p + 1) begin : port
         telconic_axis_pass rx_pass_inst     (.s_axis(mac_axis_rx[p]),      .m_axis(core_axis_rx[p]));
         telconic_axis_pass tx_pass_inst     (.s_axis(core_axis_tx[p]),     .m_axis(mac_axis_tx[p]));
         telconic_axis_pass tx_cpl_pass_inst (.s_axis(mac_axis_tx_cpl[p]),  .m_axis(core_axis_tx_cpl[p]));
+
+        assign mac_tx_pfc_req[p] = '0;
 
     end
 

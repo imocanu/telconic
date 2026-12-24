@@ -131,6 +131,10 @@ package telconic_pkg;
         logic         qos_en;       // rewrite DSCP/ECN of transmitted data packets
         logic [5:0]   dscp;
         logic [1:0]   ecn;          // 2'b10 = ECT(0)
+        logic         pfc_en;       // send PFC pause for pfc_prio when the RoCE RX FIFO fills
+        logic [2:0]   pfc_prio;
+        logic [15:0]  pfc_xoff;     // pause at this RoCE RX FIFO fill level (bytes)
+        logic [15:0]  pfc_xon;      // resume at or below this level (bytes)
     } net_cfg_t;
 
     // -----------------------------------------------------------------------

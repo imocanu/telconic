@@ -10,7 +10,7 @@
  *                             [9] IPv6, [10] VLAN, [11] DCQCN,
  *                             [15:12] log2(CC QPs), [31:16] QPs covered by the
  *                             retransmission buffer
- *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt
+ *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt, [9] PFC
  *   0x0010  CTRL          RW  [0] RoCEv2 over IPv4 enable, [1] RoCEv2 over IPv6 enable
  *   0x0014  LOCAL_IP      RW  a.b.c.d as 0xaabbccdd
  *   0x0018  LOCAL_MAC_LO  RW  MAC bits [31:0]
@@ -34,6 +34,9 @@
  *                             Typical driver loop: arm, drain CQ_POP until
  *                             CQ_COUNT is 0, re-arm (entries that arrived in
  *                             between fire immediately).
+ *   0x0050  PFC           RW  [0] enable, [3:1] priority (usually the VLAN PCP)
+ *   0x0054  PFC_THRESH    RW  [15:0] XOFF level, [31:16] XON level, in bytes of
+ *                             the 16 KB RoCE RX FIFO (default 8192 / 4096)
  *
  *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
@@ -407,6 +410,14 @@ always_ff @(posedge clk) begin
                 cc_cfg_reg.cnp_dscp <= wdata[21:16];
             end
             16'h0048: mr_enforce_reg <= wdata[0];
+            16'h0050: begin
+                net_cfg_reg.pfc_en <= wdata[0];
+                net_cfg_reg.pfc_prio <= wdata[3:1];
+            end
+            16'h0054: begin
+                net_cfg_reg.pfc_xoff <= wdata[15:0];
+                net_cfg_reg.pfc_xon <= wdata[31:16];
+            end
             16'h004C: begin
                 cq_irq_en_reg <= wdata[0];
                 if (wdata[1]) cq_irq_armed_reg <= 1'b1;
@@ -480,7 +491,9 @@ always_ff @(posedge clk) begin
             16'h0000: s_axil_rdata_reg <= 32'h54434E01;
             16'h0004: s_axil_rdata_reg <= 32'h00020000;
             16'h0008: s_axil_rdata_reg <= caps;
-            16'h000C: s_axil_rdata_reg <= {23'd0, 1'b1, 8'(N_MR)};
+            16'h000C: s_axil_rdata_reg <= {22'd0, 1'b1, 1'b1, 8'(N_MR)};
+            16'h0050: s_axil_rdata_reg <= {28'd0, net_cfg_reg.pfc_prio, net_cfg_reg.pfc_en};
+            16'h0054: s_axil_rdata_reg <= {net_cfg_reg.pfc_xon, net_cfg_reg.pfc_xoff};
             16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
             16'h004C: s_axil_rdata_reg <= {30'd0, cq_irq_armed_reg, cq_irq_en_reg};
             16'h0010: s_axil_rdata_reg <= {30'd0, net_cfg_reg.ipv6_en, net_cfg_reg.ipv4_en};
@@ -569,6 +582,8 @@ always_ff @(posedge clk) begin
         net_cfg_reg <= '0;
         net_cfg_reg.ecn <= 2'b10;          // ECT(0)
         net_cfg_reg.dscp <= 6'd26;
+        net_cfg_reg.pfc_xoff <= 16'd8192;
+        net_cfg_reg.pfc_xon <= 16'd4096;
 
         // DCQCN defaults (Zhu et al. 2015), 25G line rate
         cc_cfg_reg.np_en <= 1'b0;

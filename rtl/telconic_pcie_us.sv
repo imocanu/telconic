@@ -156,7 +156,12 @@ module telconic_pcie_us #(
 
     input  wire logic                     mac_rx_clk[PORTS],
     input  wire logic                     mac_rx_rst[PORTS],
-    telconic_axis_if.snk                      mac_axis_rx[PORTS]
+    telconic_axis_if.snk                      mac_axis_rx[PORTS],
+
+    /*
+     * PFC pause requests (mac_tx_clk), connect to the MAC's tx_pfc_req
+     */
+    output wire logic [7:0]               mac_tx_pfc_req[PORTS]
 );
 
 localparam CL_PORTS = $clog2(PORTS);
@@ -662,7 +667,9 @@ telconic_inst (
 
     .mac_rx_clk(mac_rx_clk),
     .mac_rx_rst(mac_rx_rst),
-    .mac_axis_rx(mac_axis_rx)
+    .mac_axis_rx(mac_axis_rx),
+
+    .mac_tx_pfc_req(mac_tx_pfc_req)
 );
 
 endmodule
