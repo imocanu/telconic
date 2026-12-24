@@ -8,6 +8,7 @@
  *   engine incoming payload ---------------> DMA client write path -> host
  *   engine retransmission copies <--------> on-chip retransmission buffer
  *   net RX/TX <-> telconic_cc (DCQCN: CNP generation, rate pacing) <-> engine
+ *   engine memory requests -> telconic_mr_xlate (memory region check) -> DMA client
  *
  * Network streams (IP packets) and the shim configuration connect to
  * telconic_net_shim.
@@ -23,7 +24,9 @@ module telconic_rdma #(
     // congestion control: 2**CC_W QPs
     parameter int CC_W = 4,
     // clk cycles per microsecond (timers)
-    parameter int CLK_CYC_PER_US = 250
+    parameter int CLK_CYC_PER_US = 250,
+    // memory region table entries
+    parameter int N_MR = 16
 )
 (
     input  wire logic                 clk,
@@ -106,6 +109,10 @@ logic        engine_present;
 logic [31:0] stat_ibv_rx, stat_ibv_tx, stat_crc_drop, stat_psn_drop, stat_retrans;
 logic        stat_dma_rd_err, stat_dma_wr_err, stat_dma_wr_trunc;
 logic        stat_ce_rx, stat_cnp_tx, stat_cnp_rx, stat_cnp_suppressed, stat_pacer_stall;
+logic        stat_mr_rd_violation, stat_mr_wr_violation;
+
+mr_t         mr[N_MR];
+logic        mr_enforce;
 
 logic [CC_W-1:0]    cc_stat_sel;
 logic [RATE_W-1:0]  cc_stat_rc, cc_stat_rt;
@@ -115,7 +122,8 @@ logic               cc_stat_active;
 telconic_rdma_regs #(
     .NEIGH_N(NEIGH_N),
     .RT_QPS(2**(RT_SLOT_W-4)),
-    .CC_W(CC_W)
+    .CC_W(CC_W),
+    .N_MR(N_MR)
 )
 regs_inst (
     .clk(clk),
@@ -127,6 +135,8 @@ regs_inst (
     .net_cfg(net_cfg),
     .cc_cfg(cc_cfg),
     .neigh(neigh),
+    .mr(mr),
+    .mr_enforce(mr_enforce),
 
     .m_qp_ctx(qp_ctx),
     .m_qp_ctx_valid(qp_ctx_valid),
@@ -163,7 +173,9 @@ regs_inst (
     .stat_cnp_tx(stat_cnp_tx),
     .stat_cnp_rx(stat_cnp_rx),
     .stat_cnp_suppressed(stat_cnp_suppressed),
-    .stat_pacer_stall(stat_pacer_stall)
+    .stat_pacer_stall(stat_pacer_stall),
+    .stat_mr_rd_violation(stat_mr_rd_violation),
+    .stat_mr_wr_violation(stat_mr_wr_violation)
 );
 
 // ---------------------------------------------------------------------------
@@ -208,15 +220,74 @@ fetch_fifo_inst (
 );
 
 // ---------------------------------------------------------------------------
-// Read job arbitration: READ responses first, then SQ payload
+// Memory region check and translation of engine memory requests
+// (remote READ payload reads and all engine writes; SQ payload addresses
+// come from software and are DMA addresses)
 // ---------------------------------------------------------------------------
 
+mem_req_t eng_rd_req_raw;
+logic     eng_rd_req_raw_valid;
+logic     eng_rd_req_raw_ready;
+
 mem_req_t eng_rd_req;
+logic     eng_rd_req_discard;
 logic     eng_rd_req_valid;
 logic     eng_rd_req_ready;
 
+telconic_mr_xlate #(
+    .N_MR(N_MR),
+    .IS_WRITE(1'b0)
+)
+mr_rd_inst (
+    .clk(clk),
+    .rst(rst),
+    .enforce(mr_enforce),
+    .mr(mr),
+    .s_req(eng_rd_req_raw),
+    .s_req_valid(eng_rd_req_raw_valid),
+    .s_req_ready(eng_rd_req_raw_ready),
+    .m_req(eng_rd_req),
+    .m_req_discard(eng_rd_req_discard),
+    .m_req_valid(eng_rd_req_valid),
+    .m_req_ready(eng_rd_req_ready),
+    .stat_violation(stat_mr_rd_violation)
+);
+
+mem_req_t wr_job_raw;
+logic     wr_job_raw_valid;
+logic     wr_job_raw_ready;
+
+mem_req_t wr_job;
+logic     wr_job_discard;
+logic     wr_job_valid;
+wire      wr_job_ready;
+
+telconic_mr_xlate #(
+    .N_MR(N_MR),
+    .IS_WRITE(1'b1)
+)
+mr_wr_inst (
+    .clk(clk),
+    .rst(rst),
+    .enforce(mr_enforce),
+    .mr(mr),
+    .s_req(wr_job_raw),
+    .s_req_valid(wr_job_raw_valid),
+    .s_req_ready(wr_job_raw_ready),
+    .m_req(wr_job),
+    .m_req_discard(wr_job_discard),
+    .m_req_valid(wr_job_valid),
+    .m_req_ready(wr_job_ready),
+    .stat_violation(stat_mr_wr_violation)
+);
+
+// ---------------------------------------------------------------------------
+// Read job arbitration: READ responses first, then SQ payload
+// ---------------------------------------------------------------------------
+
 mem_req_t rd_job;
 logic     rd_job_dest;
+logic     rd_job_discard;
 logic     rd_job_valid;
 wire      rd_job_ready;
 
@@ -224,9 +295,11 @@ always_comb begin
     if (eng_rd_req_valid) begin
         rd_job = eng_rd_req;
         rd_job_dest = 1'b1;
+        rd_job_discard = eng_rd_req_discard;
     end else begin
         rd_job = mem_req_t'(fetch_fifo_m_data);
         rd_job_dest = 1'b0;
+        rd_job_discard = 1'b0;
     end
     rd_job_valid = eng_rd_req_valid || fetch_fifo_m_valid;
 
@@ -239,10 +312,6 @@ end
 // ---------------------------------------------------------------------------
 
 telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1)) axis_sq_data(), axis_rd_rsp(), axis_wr();
-
-mem_req_t wr_job;
-logic     wr_job_valid;
-wire      wr_job_ready;
 
 telconic_dma_client
 dma_client_inst (
@@ -258,12 +327,14 @@ dma_client_inst (
 
     .s_rd_job(rd_job),
     .s_rd_job_dest(rd_job_dest),
+    .s_rd_job_discard(rd_job_discard),
     .s_rd_job_valid(rd_job_valid),
     .s_rd_job_ready(rd_job_ready),
     .m_axis_rd_sq(axis_sq_data),
     .m_axis_rd_rsp(axis_rd_rsp),
 
     .s_wr_job(wr_job),
+    .s_wr_job_discard(wr_job_discard),
     .s_wr_job_valid(wr_job_valid),
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
@@ -362,13 +433,13 @@ engine_inst (
     .m_cq_ready(cq_ready),
 
     .s_axis_sq_data(axis_sq_data),
-    .m_rd_req(eng_rd_req),
-    .m_rd_req_valid(eng_rd_req_valid),
-    .m_rd_req_ready(eng_rd_req_ready),
+    .m_rd_req(eng_rd_req_raw),
+    .m_rd_req_valid(eng_rd_req_raw_valid),
+    .m_rd_req_ready(eng_rd_req_raw_ready),
     .s_axis_rd_rsp(axis_rd_rsp),
-    .m_wr_req(wr_job),
-    .m_wr_req_valid(wr_job_valid),
-    .m_wr_req_ready(wr_job_ready),
+    .m_wr_req(wr_job_raw),
+    .m_wr_req_valid(wr_job_raw_valid),
+    .m_wr_req_ready(wr_job_raw_ready),
     .m_axis_wr(axis_wr),
 
     .m_rt_wr_cmd(rt_wr_cmd),

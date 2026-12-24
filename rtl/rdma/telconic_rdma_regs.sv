@@ -10,6 +10,7 @@
  *                             [9] IPv6, [10] VLAN, [11] DCQCN,
  *                             [15:12] log2(CC QPs), [31:16] QPs covered by the
  *                             retransmission buffer
+ *   0x000C  CAPS2         RO  [7:0] memory region entries
  *   0x0010  CTRL          RW  [0] RoCEv2 over IPv4 enable, [1] RoCEv2 over IPv6 enable
  *   0x0014  LOCAL_IP      RW  a.b.c.d as 0xaabbccdd
  *   0x0018  LOCAL_MAC_LO  RW  MAC bits [31:0]
@@ -25,6 +26,8 @@
  *   0x0044  QOS           RW  [5:0] data DSCP, [7:6] data ECN (2 = ECT(0)),
  *                             [8] rewrite DSCP/ECN of transmitted packets,
  *                             [21:16] CNP DSCP
+ *   0x0048  MR_CTRL       RW  [0] enforce memory regions (0: engine addresses are
+ *                             DMA addresses, as before)
  *
  *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
@@ -34,6 +37,9 @@
  *
  *   0x0400 + 32*n  NEIGH[n]: +0x00..+0x0C IP words 0..3 (IPv4 in word 0),
  *                  +0x10 MAC_LO, +0x14 [15:0] MAC_HI, [30] IPv6, [31] valid
+ *
+ *   0x0A00 + 32*n  MR[n]: +0x00 VA_LO, +0x04 VA_HI, +0x08 LEN_LO, +0x0C LEN_HI,
+ *                  +0x10 DMA_LO, +0x14 DMA_HI, +0x18 [0] valid, [1] write, [2] read
  *
  *   0x0600  CC_CTRL       RW  [0] notification point (send CNPs), [1] reaction point (DCQCN)
  *   0x0604  CC_LINE_RATE  RW  Mbit/s
@@ -58,6 +64,7 @@
  *      8 DMA rd errors   9 DMA wr errors   10 DMA wr truncations
  *     11 CE-marked rx   12 CNPs sent       13 CNPs received
  *     14 CNPs suppressed 15 pacer stall cycles
+ *     16 MR read violations 17 MR write violations
  */
 
 `resetall
@@ -67,7 +74,8 @@
 module telconic_rdma_regs #(
     parameter int NEIGH_N = 8,
     parameter int RT_QPS = 4,
-    parameter int CC_W = 4
+    parameter int CC_W = 4,
+    parameter int N_MR = 16
 )
 (
     input  wire logic                 clk,
@@ -82,6 +90,8 @@ module telconic_rdma_regs #(
     output telconic_pkg::net_cfg_t    net_cfg,
     output telconic_pkg::cc_cfg_t     cc_cfg,
     output telconic_pkg::neigh_t      neigh[NEIGH_N],
+    output telconic_pkg::mr_t         mr[N_MR],
+    output wire logic                 mr_enforce,
 
     /*
      * Engine control
@@ -130,7 +140,9 @@ module telconic_rdma_regs #(
     input  wire logic                 stat_cnp_tx,
     input  wire logic                 stat_cnp_rx,
     input  wire logic                 stat_cnp_suppressed,
-    input  wire logic                 stat_pacer_stall
+    input  wire logic                 stat_pacer_stall,
+    input  wire logic                 stat_mr_rd_violation,
+    input  wire logic                 stat_mr_wr_violation
 );
 
 import telconic_pkg::*;
@@ -150,6 +162,9 @@ if (QP_CTX_WORDS > 6 || QP_CONN_WORDS > 6 || SQ_WORDS > 7)
 if (NEIGH_N > 16)
     $fatal(0, "Error: at most 16 neighbor entries fit the register map (instance %m)");
 
+if (N_MR > 16)
+    $fatal(0, "Error: at most 16 memory regions fit the register map (instance %m)");
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -164,6 +179,8 @@ logic [31:0] qp_conn_stage_reg[QP_CONN_WORDS];
 logic [31:0] sq_stage_reg[SQ_WORDS];
 
 neigh_t neigh_reg[NEIGH_N];
+mr_t    mr_reg[N_MR];
+logic   mr_enforce_reg = 1'b0;
 
 logic qp_ctx_push_reg = 1'b0;
 logic qp_conn_push_reg = 1'b0;
@@ -177,6 +194,12 @@ assign cc_stat_sel = cc_sel_reg;
 for (genvar n = 0; n < NEIGH_N; n++) begin : neigh_out
     assign neigh[n] = neigh_reg[n];
 end
+
+for (genvar n = 0; n < N_MR; n++) begin : mr_out
+    assign mr[n] = mr_reg[n];
+end
+
+assign mr_enforce = mr_enforce_reg;
 
 logic [QP_CTX_WORDS*32-1:0]  qp_ctx_flat;
 logic [QP_CONN_WORDS*32-1:0] qp_conn_flat;
@@ -241,7 +264,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 16;
+localparam int CNT_N = 18;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -260,6 +283,8 @@ always_comb begin
     ev_inc[13] = stat_cnp_rx;
     ev_inc[14] = stat_cnp_suppressed;
     ev_inc[15] = stat_pacer_stall;
+    ev_inc[16] = stat_mr_rd_violation;
+    ev_inc[17] = stat_mr_wr_violation;
 end
 
 always_ff @(posedge clk) begin
@@ -359,6 +384,7 @@ always_ff @(posedge clk) begin
                 net_cfg_reg.qos_en <= wdata[8];
                 cc_cfg_reg.cnp_dscp <= wdata[21:16];
             end
+            16'h0048: mr_enforce_reg <= wdata[0];
             16'h0118: qp_ctx_push_reg <= 1'b1;
             16'h0158: qp_conn_push_reg <= 1'b1;
             16'h021C: sq_push_reg <= 1'b1;
@@ -392,6 +418,19 @@ always_ff @(posedge clk) begin
         for (int i = 0; i < SQ_WORDS; i++) begin
             if (waddr == 16'h0200 + 16'(4*i)) sq_stage_reg[i] <= wdata;
         end
+        for (int n = 0; n < N_MR; n++) begin
+            if (waddr == 16'h0A00 + 16'(32*n))        mr_reg[n].va[31:0]   <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 4))    mr_reg[n].va[63:32]  <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 8))    mr_reg[n].len[31:0]  <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 12))   mr_reg[n].len[63:32] <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 16))   mr_reg[n].dma[31:0]  <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 20))   mr_reg[n].dma[63:32] <= wdata;
+            if (waddr == 16'h0A00 + 16'(32*n + 24)) begin
+                mr_reg[n].valid <= wdata[0];
+                mr_reg[n].wr <= wdata[1];
+                mr_reg[n].rd <= wdata[2];
+            end
+        end
         for (int n = 0; n < NEIGH_N; n++) begin
             for (int w = 0; w < 4; w++) begin
                 if (waddr == 16'h0400 + 16'(32*n + 4*w)) neigh_reg[n].ip[w*32 +: 32] <= wdata;
@@ -415,6 +454,8 @@ always_ff @(posedge clk) begin
             16'h0000: s_axil_rdata_reg <= 32'h54434E01;
             16'h0004: s_axil_rdata_reg <= 32'h00020000;
             16'h0008: s_axil_rdata_reg <= caps;
+            16'h000C: s_axil_rdata_reg <= {24'd0, 8'(N_MR)};
+            16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
             16'h0010: s_axil_rdata_reg <= {30'd0, net_cfg_reg.ipv6_en, net_cfg_reg.ipv4_en};
             16'h0014: s_axil_rdata_reg <= net_cfg_reg.local_ip;
             16'h0018: s_axil_rdata_reg <= net_cfg_reg.local_mac[31:0];
@@ -462,6 +503,15 @@ always_ff @(posedge clk) begin
         end
         for (int i = 0; i < SQ_WORDS; i++) begin
             if (raddr == 16'h0200 + 16'(4*i)) s_axil_rdata_reg <= sq_stage_reg[i];
+        end
+        for (int n = 0; n < N_MR; n++) begin
+            if (raddr == 16'h0A00 + 16'(32*n))        s_axil_rdata_reg <= mr_reg[n].va[31:0];
+            if (raddr == 16'h0A00 + 16'(32*n + 4))    s_axil_rdata_reg <= mr_reg[n].va[63:32];
+            if (raddr == 16'h0A00 + 16'(32*n + 8))    s_axil_rdata_reg <= mr_reg[n].len[31:0];
+            if (raddr == 16'h0A00 + 16'(32*n + 12))   s_axil_rdata_reg <= mr_reg[n].len[63:32];
+            if (raddr == 16'h0A00 + 16'(32*n + 16))   s_axil_rdata_reg <= mr_reg[n].dma[31:0];
+            if (raddr == 16'h0A00 + 16'(32*n + 20))   s_axil_rdata_reg <= mr_reg[n].dma[63:32];
+            if (raddr == 16'h0A00 + 16'(32*n + 24))   s_axil_rdata_reg <= {29'd0, mr_reg[n].rd, mr_reg[n].wr, mr_reg[n].valid};
         end
         for (int n = 0; n < NEIGH_N; n++) begin
             for (int w = 0; w < 4; w++) begin
@@ -511,6 +561,11 @@ always_ff @(posedge clk) begin
 
         for (int n = 0; n < NEIGH_N; n++) begin
             neigh_reg[n].valid <= 1'b0;
+        end
+
+        mr_enforce_reg <= 1'b0;
+        for (int n = 0; n < N_MR; n++) begin
+            mr_reg[n].valid <= 1'b0;
         end
     end
 end

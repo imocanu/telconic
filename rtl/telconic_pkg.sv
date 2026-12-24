@@ -160,6 +160,21 @@ package telconic_pkg;
         logic [5:0]        cnp_dscp;
     } cc_cfg_t;
 
+    // -----------------------------------------------------------------------
+    // Memory regions
+    // -----------------------------------------------------------------------
+
+    // One registered memory region: virtual range [va, va+len) maps to the
+    // physically contiguous DMA range starting at dma.
+    typedef struct packed {
+        logic        valid;
+        logic        wr;          // engine may write (incoming WRITE/SEND, READ response data)
+        logic        rd;          // engine may read (remote READ)
+        logic [63:0] va;
+        logic [63:0] len;
+        logic [63:0] dma;
+    } mr_t;
+
     // Connection entry kept by telconic (snooped from QP connection writes)
     typedef struct packed {
         logic         valid;

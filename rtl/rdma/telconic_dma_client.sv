@@ -14,6 +14,11 @@
  *   One job is one engine packet, at most CHUNK_BYTES, ending with tlast.
  *   Longer jobs are truncated and counted in stat_wr_trunc.
  *
+ * Discarded jobs (memory region violation, see telconic_mr_xlate) never
+ * touch host memory: a discarded write job still consumes its data stream
+ * but skips the PCIe write; a discarded read job returns zeros (same length
+ * and chunking) so the engine does not wait for data.
+ *
  * MVP: one chunk in flight per direction. Addresses are DMA (bus) addresses;
  * software must use pinned, physically contiguous buffers.
  */
@@ -44,6 +49,7 @@ module telconic_dma_client #(
      */
     input  telconic_pkg::mem_req_t  s_rd_job,
     input  wire logic               s_rd_job_dest,
+    input  wire logic               s_rd_job_discard,
     input  wire logic               s_rd_job_valid,
     output wire logic               s_rd_job_ready,
     telconic_axis_if.src                m_axis_rd_sq,
@@ -53,6 +59,7 @@ module telconic_dma_client #(
      * Write jobs and data
      */
     input  telconic_pkg::mem_req_t  s_wr_job,
+    input  wire logic               s_wr_job_discard,
     input  wire logic               s_wr_job_valid,
     output wire logic               s_wr_job_ready,
     telconic_axis_if.snk                s_axis_wr,
@@ -68,6 +75,7 @@ module telconic_dma_client #(
 localparam int RAM_ADDR_W = 16;
 localparam int LOCAL_LEN_W = 16;
 localparam int NET_W = m_axis_rd_sq.DATA_W;
+localparam int NET_BYTES = NET_W/8;
 localparam int HOST_LEN_W = dma_rd_desc_req.LEN_W;
 
 if (CHUNK_BYTES >= 2**LOCAL_LEN_W || CHUNK_BYTES > 2**RAM_ADDR_W)
@@ -101,12 +109,13 @@ telconic_axis_if #(
     .DEST_EN(1),
     .DEST_W(1),
     .USER_EN(0)
-) rd_data();
+) src_data();
 
 typedef enum logic [1:0] {
     RD_IDLE,
     RD_WAIT_DMA,
-    RD_WAIT_SRC
+    RD_WAIT_SRC,
+    RD_ZERO
 } rd_state_t;
 
 rd_state_t rd_state_reg = RD_IDLE;
@@ -116,8 +125,15 @@ logic [31:0] rd_rem_reg = '0;
 logic        rd_dest_reg = 1'b0;
 logic        rd_job_ready_reg = 1'b0;
 logic        rd_err_reg = 1'b0;
+logic [31:0] zero_chunk_rem_reg = '0;
 
 wire [31:0] rd_chunk = rd_rem_reg > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : rd_rem_reg;
+
+// zero fill: one beat of min(chunk remainder, NET_BYTES) bytes
+wire        zero_active = rd_state_reg == RD_ZERO;
+wire [31:0] zero_n      = zero_chunk_rem_reg > 32'(NET_BYTES) ? 32'(NET_BYTES) : zero_chunk_rem_reg;
+wire        zero_last   = zero_chunk_rem_reg <= 32'(NET_BYTES);
+wire        zero_xfer;
 
 assign s_rd_job_ready = rd_job_ready_reg;
 assign stat_rd_err = rd_err_reg;
@@ -160,7 +176,10 @@ always_ff @(posedge clk) begin
                 rd_rem_reg <= s_rd_job.len;
                 rd_dest_reg <= s_rd_job_dest;
 
-                if (s_rd_job.len != 0) begin
+                if (s_rd_job.len != 0 && s_rd_job_discard) begin
+                    zero_chunk_rem_reg <= s_rd_job.len > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : s_rd_job.len;
+                    rd_state_reg <= RD_ZERO;
+                end else if (s_rd_job.len != 0) begin
                     dma_rd_desc_req.req_src_addr <= s_rd_job.addr;
                     dma_rd_desc_req.req_len <= HOST_LEN_W'(s_rd_job.len > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : s_rd_job.len);
                     dma_rd_desc_req.req_valid <= 1'b1;
@@ -193,6 +212,19 @@ always_ff @(posedge clk) begin
                     dma_rd_desc_req.req_len <= HOST_LEN_W'((rd_rem_reg - rd_chunk) > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : (rd_rem_reg - rd_chunk));
                     dma_rd_desc_req.req_valid <= 1'b1;
                     rd_state_reg <= RD_WAIT_DMA;
+                end
+            end
+        end
+        RD_ZERO: begin
+            if (zero_xfer) begin
+                rd_rem_reg <= rd_rem_reg - zero_n;
+                zero_chunk_rem_reg <= zero_chunk_rem_reg - zero_n;
+                if (zero_last) begin
+                    if (rd_rem_reg == zero_n) begin
+                        rd_state_reg <= RD_IDLE;
+                    end else begin
+                        zero_chunk_rem_reg <= (rd_rem_reg - zero_n) > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : (rd_rem_reg - zero_n);
+                    end
                 end
             end
         end
@@ -234,31 +266,40 @@ rd_source_inst (
     .rst(rst),
     .desc_req(src_desc),
     .desc_sts(src_desc),
-    .m_axis_rd_data(rd_data),
+    .m_axis_rd_data(src_data),
     .dma_ram_rd(rd_ram_local),
     .enable(1'b1)
 );
 
+// source data or zero fill
+wire [NET_W-1:0]     rd_tdata  = zero_active ? '0 : src_data.tdata;
+wire [NET_BYTES-1:0] rd_tkeep  = zero_active ? NET_BYTES'({NET_BYTES{1'b1}} >> (32'(NET_BYTES) - zero_n)) : src_data.tkeep;
+wire                 rd_tlast  = zero_active ? zero_last : src_data.tlast;
+wire                 rd_tvalid = zero_active ? 1'b1 : src_data.tvalid;
+wire                 rd_tdest  = zero_active ? rd_dest_reg : src_data.tdest[0];
+wire                 rd_tready = rd_tdest ? m_axis_rd_rsp.tready : m_axis_rd_sq.tready;
+
+assign src_data.tready = !zero_active && rd_tready;
+assign zero_xfer = zero_active && rd_tready;
+
 // demux by tdest: 0 = SQ payload, 1 = READ response
-assign m_axis_rd_sq.tdata  = rd_data.tdata;
-assign m_axis_rd_sq.tkeep  = rd_data.tkeep;
-assign m_axis_rd_sq.tstrb  = rd_data.tkeep;
+assign m_axis_rd_sq.tdata  = rd_tdata;
+assign m_axis_rd_sq.tkeep  = rd_tkeep;
+assign m_axis_rd_sq.tstrb  = rd_tkeep;
 assign m_axis_rd_sq.tid    = '0;
 assign m_axis_rd_sq.tdest  = '0;
 assign m_axis_rd_sq.tuser  = '0;
-assign m_axis_rd_sq.tlast  = rd_data.tlast;
-assign m_axis_rd_sq.tvalid = rd_data.tvalid && !rd_data.tdest[0];
+assign m_axis_rd_sq.tlast  = rd_tlast;
+assign m_axis_rd_sq.tvalid = rd_tvalid && !rd_tdest;
 
-assign m_axis_rd_rsp.tdata  = rd_data.tdata;
-assign m_axis_rd_rsp.tkeep  = rd_data.tkeep;
-assign m_axis_rd_rsp.tstrb  = rd_data.tkeep;
+assign m_axis_rd_rsp.tdata  = rd_tdata;
+assign m_axis_rd_rsp.tkeep  = rd_tkeep;
+assign m_axis_rd_rsp.tstrb  = rd_tkeep;
 assign m_axis_rd_rsp.tid    = '0;
 assign m_axis_rd_rsp.tdest  = '0;
 assign m_axis_rd_rsp.tuser  = '0;
-assign m_axis_rd_rsp.tlast  = rd_data.tlast;
-assign m_axis_rd_rsp.tvalid = rd_data.tvalid && rd_data.tdest[0];
-
-assign rd_data.tready = rd_data.tdest[0] ? m_axis_rd_rsp.tready : m_axis_rd_sq.tready;
+assign m_axis_rd_rsp.tlast  = rd_tlast;
+assign m_axis_rd_rsp.tvalid = rd_tvalid && rd_tdest;
 
 // ===========================================================================
 // Write path
@@ -288,6 +329,7 @@ typedef enum logic [1:0] {
 wr_state_t wr_state_reg = WR_IDLE;
 
 logic [63:0] wr_addr_reg = '0;
+logic        wr_discard_reg = 1'b0;
 logic        wr_job_ready_reg = 1'b0;
 logic        wr_err_reg = 1'b0;
 logic        wr_trunc_reg = 1'b0;
@@ -333,6 +375,7 @@ always_ff @(posedge clk) begin
             if (s_wr_job_valid && !wr_job_ready_reg) begin
                 wr_job_ready_reg <= 1'b1;
                 wr_addr_reg <= s_wr_job.addr;
+                wr_discard_reg <= s_wr_job_discard;
 
                 if (s_wr_job.len > 32'(CHUNK_BYTES)) begin
                     wr_trunc_reg <= 1'b1;
@@ -345,7 +388,8 @@ always_ff @(posedge clk) begin
         end
         WR_WAIT_SINK: begin
             if (sink_desc.sts_valid) begin
-                if (sink_desc.sts_len != 0) begin
+                // data is consumed either way; a discarded job is not written to the host
+                if (sink_desc.sts_len != 0 && !wr_discard_reg) begin
                     dma_wr_desc_req.req_dst_addr <= wr_addr_reg;
                     dma_wr_desc_req.req_len <= HOST_LEN_W'(sink_desc.sts_len);
                     dma_wr_desc_req.req_valid <= 1'b1;

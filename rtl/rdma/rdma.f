@@ -1,4 +1,5 @@
 telconic_rdma.sv
 telconic_rdma_regs.sv
 telconic_dma_client.sv
+telconic_mr_xlate.sv
 telconic_retrans_mem.sv
