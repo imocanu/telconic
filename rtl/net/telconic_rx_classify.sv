@@ -15,7 +15,7 @@
  * flag and the PTP timestamp), so Linux still sees ARP, ND, other VLANs etc.
  *
  * Header bytes 0..61 are collected while the frame is buffered in a small FIFO;
- * the decision is made once byte 61 has arrived or at tlast. The MAC RX stream
+ * the decision is made two cycles after byte 61 or tlast. The MAC RX stream
  * has no backpressure, so both outputs must always accept data.
  *
  * cfg is quasi-static: change it only while RoCE is disabled.
@@ -70,8 +70,8 @@ wire               data_fifo_m_valid;
 logic              data_fifo_m_ready;
 
 wire               dec_fifo_s_ready;
-logic              dec_fifo_s_valid;
-logic              dec_fifo_s_data;
+wire               dec_fifo_s_valid;
+wire               dec_fifo_s_data;
 wire               dec_fifo_m_data;
 wire               dec_fifo_m_valid;
 logic              dec_fifo_m_ready;
@@ -116,6 +116,8 @@ logic [7:0] hdr_reg[HDR_BYTES];
 logic [7:0] hdr_cur[HDR_BYTES];
 logic [BEAT_CNT_W-1:0] beat_cnt_reg = '0;
 logic decided_reg = 1'b0;
+logic dec_pending_reg = 1'b0;       // hdr_reg holds a header to classify
+logic dec_complete_reg = 1'b0;      // all HDR_BYTES were received
 
 // header bytes including the current beat
 always_comb begin
@@ -132,12 +134,12 @@ always_comb begin
 end
 
 // ---------------------------------------------------------------------------
-// Parse
+// Parse (from hdr_reg, the cycle after the last header beat)
 // ---------------------------------------------------------------------------
 
-wire        is_tagged = {hdr_cur[12], hdr_cur[13]} == ETH_TYPE_VLAN;
-wire [11:0] vid       = {hdr_cur[14][3:0], hdr_cur[15]};
-wire [15:0] eth_type  = is_tagged ? {hdr_cur[16], hdr_cur[17]} : {hdr_cur[12], hdr_cur[13]};
+wire        is_tagged = {hdr_reg[12], hdr_reg[13]} == ETH_TYPE_VLAN;
+wire [11:0] vid       = {hdr_reg[14][3:0], hdr_reg[15]};
+wire [15:0] eth_type  = is_tagged ? {hdr_reg[16], hdr_reg[17]} : {hdr_reg[12], hdr_reg[13]};
 
 // bytes of the IP header (after the optional VLAN tag)
 localparam int L3_BYTES = IPV6_HDR_BYTES + 4;
@@ -148,7 +150,7 @@ logic [127:0] v6_dst;
 
 always_comb begin
     for (int k = 0; k < L3_BYTES; k++) begin
-        l3[k] = is_tagged ? hdr_cur[ETH_VLAN_HDR_BYTES + k] : hdr_cur[ETH_HDR_BYTES + k];
+        l3[k] = is_tagged ? hdr_reg[ETH_VLAN_HDR_BYTES + k] : hdr_reg[ETH_HDR_BYTES + k];
     end
     for (int i = 0; i < 4; i++) begin
         v4_dst[(3-i)*8 +: 8] = l3[16 + i];
@@ -161,40 +163,65 @@ end
 wire [7:0] l3_b0 = l3[0];
 wire [7:0] l3_b6 = l3[6];
 
-wire vlan_ok = !is_tagged || !cfg.vlan_rx_filter || vid == cfg.vlan_vid;
+// field comparisons, registered before they are combined
+logic cmp_valid_reg = 1'b0;
+logic cmp_complete_reg = 1'b0;
+logic cmp_vlan_ok_reg = 1'b0;
+logic cmp_v4_hdr_reg = 1'b0;
+logic cmp_v4_port_reg = 1'b0;
+logic cmp_v4_dst_reg = 1'b0;
+logic cmp_v6_hdr_reg = 1'b0;
+logic cmp_v6_port_reg = 1'b0;
+logic cmp_v6_dst_hi_reg = 1'b0;
+logic cmp_v6_dst_lo_reg = 1'b0;
 
-wire is_v4 = cfg.ipv4_en
-    && eth_type == ETH_TYPE_IPV4
-    && l3_b0 == 8'h45
-    && {l3_b6[5:0], l3[7]} == 14'd0        // MF = 0, fragment offset = 0
-    && l3[9] == 8'd17
-    && {l3[22], l3[23]} == ROCE_UDP_PORT
-    && v4_dst == cfg.local_ip;
+always_ff @(posedge clk) begin
+    if (dec_fifo_s_ready) begin
+        cmp_valid_reg <= dec_pending_reg;
+        cmp_complete_reg <= dec_complete_reg;
+        cmp_vlan_ok_reg <= !is_tagged || !cfg.vlan_rx_filter || vid == cfg.vlan_vid;
 
-wire is_v6 = cfg.ipv6_en
-    && eth_type == ETH_TYPE_IPV6
-    && l3_b0[7:4] == 4'd6
-    && l3_b6 == 8'd17
-    && {l3[42], l3[43]} == ROCE_UDP_PORT
-    && v6_dst == cfg.local_ip6;
+        cmp_v4_hdr_reg <= cfg.ipv4_en
+            && eth_type == ETH_TYPE_IPV4
+            && l3_b0 == 8'h45
+            && {l3_b6[5:0], l3[7]} == 14'd0        // MF = 0, fragment offset = 0
+            && l3[9] == 8'd17;
+        cmp_v4_port_reg <= {l3[22], l3[23]} == ROCE_UDP_PORT;
+        cmp_v4_dst_reg <= v4_dst == cfg.local_ip;
+
+        cmp_v6_hdr_reg <= cfg.ipv6_en
+            && eth_type == ETH_TYPE_IPV6
+            && l3_b0[7:4] == 4'd6
+            && l3_b6 == 8'd17;
+        cmp_v6_port_reg <= {l3[42], l3[43]} == ROCE_UDP_PORT;
+        cmp_v6_dst_hi_reg <= v6_dst[127:64] == cfg.local_ip6[127:64];
+        cmp_v6_dst_lo_reg <= v6_dst[63:0] == cfg.local_ip6[63:0];
+    end
+
+    if (rst) begin
+        cmp_valid_reg <= 1'b0;
+    end
+end
+
+wire is_v4 = cmp_v4_hdr_reg && cmp_v4_port_reg && cmp_v4_dst_reg;
+wire is_v6 = cmp_v6_hdr_reg && cmp_v6_port_reg && cmp_v6_dst_hi_reg && cmp_v6_dst_lo_reg;
 
 wire hdr_complete = (int'(beat_cnt_reg) + 1) * BYTES >= HDR_BYTES;
 
 // RoCE frames are at least 62 bytes, so a frame that ends earlier is not RoCE;
 // the header fields checked lie inside the received bytes otherwise
-wire is_roce = hdr_complete && vlan_ok && (is_v4 || is_v6);
+wire is_roce = cmp_complete_reg && cmp_vlan_ok_reg && (is_v4 || is_v6);
 
-always_comb begin
-    dec_fifo_s_valid = 1'b0;
-    dec_fifo_s_data = 1'b0;
-
-    if (s_axis.tvalid && data_fifo_s_ready && !decided_reg && (hdr_complete || s_axis.tlast)) begin
-        dec_fifo_s_valid = 1'b1;
-        dec_fifo_s_data = is_roce;
-    end
-end
+// If the decision FIFO is full, s_axis.tready is low and all stages hold their
+// values, so no decision is lost.
+assign dec_fifo_s_valid = cmp_valid_reg;
+assign dec_fifo_s_data = is_roce;
 
 always_ff @(posedge clk) begin
+    if (dec_fifo_s_ready) begin
+        dec_pending_reg <= 1'b0;
+    end
+
     if (in_xfer) begin
         for (int b = 0; b < HDR_BYTES; b++) begin
             hdr_reg[b] <= hdr_cur[b];
@@ -204,7 +231,9 @@ always_ff @(posedge clk) begin
             beat_cnt_reg <= beat_cnt_reg + 1;
         end
 
-        if (dec_fifo_s_valid) begin
+        if (!decided_reg && (hdr_complete || s_axis.tlast)) begin
+            dec_pending_reg <= 1'b1;
+            dec_complete_reg <= hdr_complete;
             decided_reg <= 1'b1;
         end
 
@@ -217,6 +246,7 @@ always_ff @(posedge clk) begin
     if (rst) begin
         beat_cnt_reg <= '0;
         decided_reg <= 1'b0;
+        dec_pending_reg <= 1'b0;
     end
 end
 
