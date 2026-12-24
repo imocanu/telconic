@@ -15,6 +15,7 @@ design.
 - Completion queue interrupt
 - PFC pause generation from the RoCE RX FIFO level
 - Several packets (NIC) and DMA chunks (RDMA) in flight per direction
+- TX/RX checksum offload for TCP, UDP and other Internet checksums
 - Drop and error counters per NIC port and for the RoCE RX FIFO
 - Block RAM option for `telconic_sync_fifo`
 
@@ -23,7 +24,6 @@ design.
 | Feature | Where it exists | Fit for telconic |
 |---|---|---|
 | Multiple queues with RSS (Toeplitz hash spreading flows across CPU cores) | Corundum (full version), OpenNIC (AMD QDMA) | Good. telconic uses Corundum-micro, which has a single queue path. |
-| TX/RX checksum offload (IPv4, TCP/UDP) | Corundum | Easy. Self-contained in the TX/RX paths. |
 | Per-packet PTP hardware timestamps | Corundum | Good. `rtl/lib/ptp` is already vendored, and timestamps are needed by several items below. |
 | TCP/IP offload stack | Coyote | Large. A second transport next to RoCE. |
 | Virtual memory with a TLB (page-based MR translation) | Coyote | Medium. Replaces the flat base/length MR table. |
@@ -52,8 +52,7 @@ design.
 
 1. **PTP timestamps.** Mostly wiring the existing `rtl/lib/ptp`. Enables
    G.8275.1, TSN and delay-based congestion control.
-2. **Checksum offload, then multi-queue with RSS.** Standard NIC features,
-   each a small patch.
+2. **Multi-queue with RSS.** Standard NIC feature.
 3. **Selective retransmission.** Better RDMA behavior under loss, and a step
    toward UET.
 4. **Telecom parsing (GTP-U decap, eCPRI, SRv6).** Choose by target use case:

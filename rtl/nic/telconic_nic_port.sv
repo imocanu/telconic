@@ -559,9 +559,10 @@ cpl_wr_inst (
     .stat_event_drop(stat_event_drop)
 );
 
-// drop and error counters
+// drop and error counters, features
 telconic_nic_drop_cnt #(
-    .CNT_N(10)
+    .CNT_N(10),
+    .FEATURES(32'h0000_0003) // RX and TX checksum
 )
 drop_cnt_inst (
     .clk(clk),

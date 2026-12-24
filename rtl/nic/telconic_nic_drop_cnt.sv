@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CERN-OHL-S-2.0
 /*
- * telconic: NIC port drop and error counters (AXI-Lite, read only)
+ * telconic: NIC port drop and error counters, features (AXI-Lite, read only)
  *
  * Mapped at offset 0x8000 of each port's host register window. Register 4*k is
  * counter k; other addresses read 0 and writes are ignored.
@@ -15,6 +15,7 @@
  *   0x1C  Event lost: event queue full or disabled
  *   0x20  DMA read errors (descriptors and TX data)
  *   0x24  DMA write errors (RX data, completions and events)
+ *   0x80  Features: bit 0 RX checksum, bit 1 TX checksum
  *
  * Counters are 32 bits and wrap; software takes differences. Only a reset
  * clears them. On the RDMA port, RoCE frames are split off before the NIC and
@@ -26,7 +27,8 @@
 `default_nettype none
 
 module telconic_nic_drop_cnt #(
-    parameter int CNT_N = 10
+    parameter int CNT_N = 10,
+    parameter logic [31:0] FEATURES = '0
 )
 (
     input  wire logic              clk,
@@ -48,6 +50,10 @@ if (s_axil_rd.DATA_W != 32)
     $fatal(0, "Error: AXI data width must be 32 (instance %m)");
 
 localparam int IDX_W = s_axil_rd.ADDR_W-2;
+localparam int FEATURES_IDX = 32;
+
+if (CNT_N > FEATURES_IDX)
+    $fatal(0, "Error: too many counters (instance %m)");
 
 logic [CNT_N-1:0] inc_reg = '0;
 logic [31:0] cnt_reg[CNT_N] = '{default: '0};
@@ -98,6 +104,7 @@ always_ff @(posedge clk) begin
         for (int k = 0; k < CNT_N; k++) begin
             if (rd_idx == IDX_W'(k)) s_axil_rdata_reg <= cnt_reg[k];
         end
+        if (rd_idx == IDX_W'(FEATURES_IDX)) s_axil_rdata_reg <= FEATURES;
     end
 
     if (rst) begin
