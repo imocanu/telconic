@@ -21,6 +21,9 @@ Authors:
  * transmitted, and completions are returned, in descriptor order.
  *
  * Descriptor lengths above SLOT_SIZE are truncated to SLOT_SIZE.
+ *
+ * Descriptor bits [31:16] are a checksum command, see telconic_nic_tx_csum; 0
+ * sends the packet as it is.  Truncated packets get no checksum.
  */
 module telconic_nic_tx #(
     parameter WQN_W = 5,
@@ -99,8 +102,15 @@ telconic_dma_desc_if #(
     .ID_EN(0),
     .DEST_EN(0),
     .USER_EN(1),
-    .USER_W(1)
+    .USER_W(17)
 ) dma_desc();
+
+// packet data with the checksum command in tuser[16:1]
+telconic_axis_if #(
+    .DATA_W(tx_data.DATA_W),
+    .USER_EN(1),
+    .USER_W(17)
+) tx_data_int();
 
 // slot ring pointers, in the order a packet passes them
 logic [SLOT_AW+1-1:0] slot_desc_ptr_reg = '0;   // descriptor stored
@@ -118,6 +128,7 @@ wire [SLOT_AW-1:0] slot_finish_idx = slot_finish_ptr_reg[SLOT_AW-1:0];
 logic [SLOT_CNT-1:0] slot_data_valid_reg = '0;
 logic [63:0] slot_addr_reg[SLOT_CNT] = '{default: '0};
 logic [15:0] slot_len_reg[SLOT_CNT] = '{default: '0};
+logic [15:0] slot_csum_cmd_reg[SLOT_CNT] = '{default: '0};
 logic [m_axis_cpl.DEST_W-1:0] slot_cqn_reg[SLOT_CNT] = '{default: '0};
 logic [95:0] slot_ts_reg[SLOT_CNT] = '{default: '0};
 
@@ -249,7 +260,6 @@ always_ff @(posedge clk) begin
     dma_desc.req_tag <= '0; // transmitted in order, status not used
     dma_desc.req_id <= '0;
     dma_desc.req_dest <= '0;
-    dma_desc.req_user <= '0;
     dma_desc.req_valid <= dma_desc.req_valid && !dma_desc.req_ready;
 
     m_axis_cpl.tkeep <= '0;
@@ -277,8 +287,10 @@ always_ff @(posedge clk) begin
         slot_addr_reg[slot_desc_idx] <= s_axis_desc.tdata[127:64];
         if (s_axis_desc.tdata[47:32] > 16'(SLOT_SIZE)) begin
             slot_len_reg[slot_desc_idx] <= 16'(SLOT_SIZE);
+            slot_csum_cmd_reg[slot_desc_idx] <= '0;
         end else begin
             slot_len_reg[slot_desc_idx] <= s_axis_desc.tdata[47:32];
+            slot_csum_cmd_reg[slot_desc_idx] <= s_axis_desc.tdata[31:16];
         end
         slot_cqn_reg[slot_desc_idx] <= s_axis_desc.tdest; // CQN
 
@@ -302,6 +314,7 @@ always_ff @(posedge clk) begin
     if (slot_data_valid_reg[slot_stream_idx] && (!dma_desc.req_valid || dma_desc.req_ready)) begin
         dma_desc.req_src_addr <= RAM_ADDR_W'({slot_stream_idx, {CL_SLOT_SIZE{1'b0}}});
         dma_desc.req_len <= slot_len_reg[slot_stream_idx];
+        dma_desc.req_user <= {slot_csum_cmd_reg[slot_stream_idx], 1'b0};
         dma_desc.req_valid <= 1'b1;
 
         slot_data_valid_reg[slot_stream_idx] <= 1'b0;
@@ -391,7 +404,7 @@ dma_inst (
     /*
      * AXI stream read data output
      */
-    .m_axis_rd_data(tx_data),
+    .m_axis_rd_data(tx_data_int),
 
     /*
      * RAM interface
@@ -402,6 +415,16 @@ dma_inst (
      * Configuration
      */
     .enable(1'b1)
+);
+
+telconic_nic_tx_csum #(
+    .MAX_FRAME(SLOT_SIZE)
+)
+tx_csum_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis(tx_data_int),
+    .m_axis(tx_data)
 );
 
 endmodule

@@ -21,6 +21,12 @@ Authors:
  * used, and completions are returned, in receive order.
  *
  * Packets are truncated to SLOT_SIZE, and dropped if no descriptor is available.
+ *
+ * Completions carry a checksum for software to verify TCP, UDP and others:
+ *
+ *   [0]      checksum valid, clear if the packet was truncated to SLOT_SIZE
+ *   [31:16]  one's complement sum of the 16-bit big-endian words after the
+ *            14 byte Ethernet header, not inverted, including any padding
  */
 module telconic_nic_rx #(
     parameter WQN_W = 5,
@@ -126,6 +132,13 @@ logic [63:0] slot_addr_reg[SLOT_CNT] = '{default: '0};
 logic [15:0] slot_buf_len_reg[SLOT_CNT] = '{default: '0};
 logic [m_axis_cpl.DEST_W-1:0] slot_cqn_reg[SLOT_CNT] = '{default: '0};
 logic [95:0] slot_ts_reg[SLOT_CNT] = '{default: '0};
+logic [15:0] slot_csum_reg[SLOT_CNT] = '{default: '0};
+logic [SLOT_CNT-1:0] slot_csum_ok_reg = '0;
+
+// sums are ready a few cycles after the end of the frame, long before the
+// descriptor for it has been read; the first index is one frame ahead or equal
+logic [SLOT_AW-1:0] slot_last_idx_reg = '0;
+logic [SLOT_AW-1:0] slot_csum_idx_reg = '0;
 
 // frames longer than SLOT_BEATS beats do not fit in a slot
 localparam SLOT_BEATS = SLOT_SIZE/rx_data.KEEP_W;
@@ -231,6 +244,27 @@ end else begin
 
 end
 
+localparam ETH_HDR_LEN = 14;
+
+wire [15:0] rx_csum;
+wire rx_csum_valid;
+
+telconic_nic_csum #(
+    .DATA_W(rx_data.DATA_W),
+    .START_W(8)
+)
+rx_csum_inst (
+    .clk(clk),
+    .rst(rst),
+    .start(8'(ETH_HDR_LEN)),
+    .data(rx_data.tdata),
+    .keep(rx_data.tkeep),
+    .last(rx_data.tlast),
+    .valid(rx_data.tvalid && rx_data.tready),
+    .sum(rx_csum),
+    .sum_valid(rx_csum_valid)
+);
+
 always_ff @(posedge clk) begin
     m_axis_desc_req_tvalid_reg <= m_axis_desc_req_tvalid_reg && !m_axis_desc_req.tready;
 
@@ -276,6 +310,8 @@ always_ff @(posedge clk) begin
         if (rx_data.tlast) begin
             beat_cnt_reg <= '0;
             stat_oversize_reg <= beat_cnt_reg == SLOT_BEATS;
+            slot_csum_ok_reg[slot_last_idx_reg] <= beat_cnt_reg != SLOT_BEATS;
+            slot_last_idx_reg <= slot_last_idx_reg + 1;
         end else if (beat_cnt_reg != SLOT_BEATS) begin
             beat_cnt_reg <= beat_cnt_reg + 1;
         end
@@ -297,6 +333,11 @@ always_ff @(posedge clk) begin
     if (dma_desc.sts_valid) begin
         slot_len_reg[dma_desc.sts_tag] <= dma_desc.sts_len;
         slot_frame_ptr_reg <= slot_frame_ptr_reg + 1;
+    end
+
+    if (rx_csum_valid) begin
+        slot_csum_reg[slot_csum_idx_reg] <= rx_csum;
+        slot_csum_idx_reg <= slot_csum_idx_reg + 1;
     end
 
     if (rx_ptp_ts_valid) begin
@@ -351,6 +392,8 @@ always_ff @(posedge clk) begin
             slot_finish_ptr_reg <= slot_finish_ptr_reg + 1;
         end else if (slot_done_reg[slot_finish_idx] && (!m_axis_cpl.tvalid || m_axis_cpl.tready)) begin
             m_axis_cpl.tdata <= '0;
+            m_axis_cpl.tdata[0]       <= slot_csum_ok_reg[slot_finish_idx];
+            m_axis_cpl.tdata[31:16]   <= slot_csum_reg[slot_finish_idx];
             m_axis_cpl.tdata[47:32]   <= slot_len_reg[slot_finish_idx];
             m_axis_cpl.tdata[127:112] <= slot_ts_reg[slot_finish_idx][63:48]; // sec
             m_axis_cpl.tdata[95:64]   <= slot_ts_reg[slot_finish_idx][47:16]; // ns
@@ -370,6 +413,8 @@ always_ff @(posedge clk) begin
         slot_write_ptr_reg <= '0;
         slot_finish_ptr_reg <= '0;
         slot_ts_idx_reg <= '0;
+        slot_last_idx_reg <= '0;
+        slot_csum_idx_reg <= '0;
         slot_done_reg <= '0;
         slot_drop_reg <= '0;
         beat_cnt_reg <= '0;
