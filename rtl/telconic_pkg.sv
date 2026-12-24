@@ -18,7 +18,7 @@ package telconic_pkg;
     localparam int PMTU_BYTES = 4096;
 
     // Largest single host DMA transfer issued by telconic_dma_client.
-    // Must fit in the client's staging RAM.
+    // One slot of the client's staging RAM holds one chunk.
     localparam int CHUNK_BYTES = 4096;
 
     // RoCE engine datapath width (RoCE stack AXI_NET_BITS)
