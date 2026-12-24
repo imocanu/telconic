@@ -135,9 +135,9 @@ end
 // Parse
 // ---------------------------------------------------------------------------
 
-wire        tagged   = {hdr_cur[12], hdr_cur[13]} == ETH_TYPE_VLAN;
-wire [11:0] vid      = {hdr_cur[14][3:0], hdr_cur[15]};
-wire [15:0] eth_type = tagged ? {hdr_cur[16], hdr_cur[17]} : {hdr_cur[12], hdr_cur[13]};
+wire        is_tagged = {hdr_cur[12], hdr_cur[13]} == ETH_TYPE_VLAN;
+wire [11:0] vid       = {hdr_cur[14][3:0], hdr_cur[15]};
+wire [15:0] eth_type  = is_tagged ? {hdr_cur[16], hdr_cur[17]} : {hdr_cur[12], hdr_cur[13]};
 
 // bytes of the IP header (after the optional VLAN tag)
 localparam int L3_BYTES = IPV6_HDR_BYTES + 4;
@@ -148,7 +148,7 @@ logic [127:0] v6_dst;
 
 always_comb begin
     for (int k = 0; k < L3_BYTES; k++) begin
-        l3[k] = tagged ? hdr_cur[ETH_VLAN_HDR_BYTES + k] : hdr_cur[ETH_HDR_BYTES + k];
+        l3[k] = is_tagged ? hdr_cur[ETH_VLAN_HDR_BYTES + k] : hdr_cur[ETH_HDR_BYTES + k];
     end
     for (int i = 0; i < 4; i++) begin
         v4_dst[(3-i)*8 +: 8] = l3[16 + i];
@@ -161,7 +161,7 @@ end
 wire [7:0] l3_b0 = l3[0];
 wire [7:0] l3_b6 = l3[6];
 
-wire vlan_ok = !tagged || !cfg.vlan_rx_filter || vid == cfg.vlan_vid;
+wire vlan_ok = !is_tagged || !cfg.vlan_rx_filter || vid == cfg.vlan_vid;
 
 wire is_v4 = cfg.ipv4_en
     && eth_type == ETH_TYPE_IPV4
