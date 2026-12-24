@@ -1,0 +1,5 @@
+telconic_cc.sv
+telconic_roce_rx_inspect.sv
+telconic_cnp_gen.sv
+telconic_dcqcn.sv
+telconic_tx_pacer.sv

@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: CERN-OHL-S-2.0
+/*
+ * telconic: RDMA block (clk domain)
+ *
+ *   registers -> QP ctx / QP conn / SQ -> RoCE engine -> CQ -> registers
+ *   SQ WRITE/SEND -> payload fetch job -+
+ *   engine READ-response request -------+-> DMA client read path -> engine
+ *   engine incoming payload ---------------> DMA client write path -> host
+ *   engine retransmission copies <--------> on-chip retransmission buffer
+ *   net RX/TX <-> telconic_cc (DCQCN: CNP generation, rate pacing) <-> engine
+ *
+ * Network streams (IP packets) and the shim configuration connect to
+ * telconic_net_shim.
+ */
+
+`resetall
+`timescale 1ns / 1ps
+`default_nettype none
+
+module telconic_rdma #(
+    parameter int NEIGH_N = 8,
+    parameter int RT_SLOT_W = 6,
+    // congestion control: 2**CC_W QPs
+    parameter int CC_W = 4,
+    // clk cycles per microsecond (timers)
+    parameter int CLK_CYC_PER_US = 250
+)
+(
+    input  wire logic                 clk,
+    input  wire logic                 rst,
+
+    /*
+     * Control registers
+     */
+    telconic_axil_if.wr_slv               s_axil_wr,
+    telconic_axil_if.rd_slv               s_axil_rd,
+
+    /*
+     * DMA
+     */
+    telconic_dma_desc_if.req_src          dma_rd_desc_req,
+    telconic_dma_desc_if.sts_snk          dma_rd_desc_sts,
+    telconic_dma_desc_if.req_src          dma_wr_desc_req,
+    telconic_dma_desc_if.sts_snk          dma_wr_desc_sts,
+    telconic_dma_ram_if.wr_slv            dma_ram_wr,
+    telconic_dma_ram_if.rd_slv            dma_ram_rd,
+
+    /*
+     * Network (to/from telconic_net_shim)
+     */
+    telconic_axis_if.snk                  s_axis_net_rx,
+    telconic_axis_if.src                  m_axis_net_tx,
+
+    output telconic_pkg::net_cfg_t    net_cfg,
+    output telconic_pkg::neigh_t      neigh[NEIGH_N],
+
+    input  wire logic                 stat_rx_roce_pkt,
+    input  wire logic                 stat_tx_roce_pkt,
+    input  wire logic                 stat_tx_neigh_miss
+);
+
+import telconic_pkg::*;
+
+localparam int NET_W = s_axis_net_rx.DATA_W;
+
+if (2**CC_W * 4 > CLK_CYC_PER_US)
+    $fatal(0, "Error: too many CC QPs for the timer walk (instance %m)");
+
+// ---------------------------------------------------------------------------
+// Microsecond tick
+// ---------------------------------------------------------------------------
+
+logic [$clog2(CLK_CYC_PER_US)-1:0] tick_cnt_reg = '0;
+logic tick_us_reg = 1'b0;
+
+always_ff @(posedge clk) begin
+    tick_us_reg <= 1'b0;
+    if (tick_cnt_reg == ($clog2(CLK_CYC_PER_US))'(CLK_CYC_PER_US-1)) begin
+        tick_cnt_reg <= '0;
+        tick_us_reg <= 1'b1;
+    end else begin
+        tick_cnt_reg <= tick_cnt_reg + 1;
+    end
+    if (rst) begin
+        tick_cnt_reg <= '0;
+        tick_us_reg <= 1'b0;
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Registers
+// ---------------------------------------------------------------------------
+
+qp_ctx_t  qp_ctx;
+logic     qp_ctx_valid, qp_ctx_ready;
+qp_conn_t qp_conn;
+logic     qp_conn_valid, qp_conn_ready;
+sq_wqe_t  sq;
+logic     sq_valid, sq_ready;
+cqe_t     cq;
+logic     cq_valid, cq_ready;
+
+cc_cfg_t  cc_cfg;
+
+logic        engine_present;
+logic [31:0] stat_ibv_rx, stat_ibv_tx, stat_crc_drop, stat_psn_drop, stat_retrans;
+logic        stat_dma_rd_err, stat_dma_wr_err, stat_dma_wr_trunc;
+logic        stat_ce_rx, stat_cnp_tx, stat_cnp_rx, stat_cnp_suppressed, stat_pacer_stall;
+
+logic [CC_W-1:0]    cc_stat_sel;
+logic [RATE_W-1:0]  cc_stat_rc, cc_stat_rt;
+logic [ALPHA_W-1:0] cc_stat_alpha;
+logic               cc_stat_active;
+
+telconic_rdma_regs #(
+    .NEIGH_N(NEIGH_N),
+    .RT_QPS(2**(RT_SLOT_W-4)),
+    .CC_W(CC_W)
+)
+regs_inst (
+    .clk(clk),
+    .rst(rst),
+
+    .s_axil_wr(s_axil_wr),
+    .s_axil_rd(s_axil_rd),
+
+    .net_cfg(net_cfg),
+    .cc_cfg(cc_cfg),
+    .neigh(neigh),
+
+    .m_qp_ctx(qp_ctx),
+    .m_qp_ctx_valid(qp_ctx_valid),
+    .m_qp_ctx_ready(qp_ctx_ready),
+    .m_qp_conn(qp_conn),
+    .m_qp_conn_valid(qp_conn_valid),
+    .m_qp_conn_ready(qp_conn_ready),
+    .m_sq(sq),
+    .m_sq_valid(sq_valid),
+    .m_sq_ready(sq_ready),
+    .s_cq(cq),
+    .s_cq_valid(cq_valid),
+    .s_cq_ready(cq_ready),
+
+    .cc_stat_sel(cc_stat_sel),
+    .cc_stat_rc(cc_stat_rc),
+    .cc_stat_rt(cc_stat_rt),
+    .cc_stat_alpha(cc_stat_alpha),
+    .cc_stat_active(cc_stat_active),
+
+    .engine_present(engine_present),
+    .stat_rx_roce_pkt(stat_rx_roce_pkt),
+    .stat_tx_roce_pkt(stat_tx_roce_pkt),
+    .stat_tx_neigh_miss(stat_tx_neigh_miss),
+    .stat_ibv_rx(stat_ibv_rx),
+    .stat_ibv_tx(stat_ibv_tx),
+    .stat_crc_drop(stat_crc_drop),
+    .stat_psn_drop(stat_psn_drop),
+    .stat_retrans(stat_retrans),
+    .stat_dma_rd_err(stat_dma_rd_err),
+    .stat_dma_wr_err(stat_dma_wr_err),
+    .stat_dma_wr_trunc(stat_dma_wr_trunc),
+    .stat_ce_rx(stat_ce_rx),
+    .stat_cnp_tx(stat_cnp_tx),
+    .stat_cnp_rx(stat_cnp_rx),
+    .stat_cnp_suppressed(stat_cnp_suppressed),
+    .stat_pacer_stall(stat_pacer_stall)
+);
+
+// ---------------------------------------------------------------------------
+// SQ fork: engine + payload fetch job for WRITE/SEND
+// ---------------------------------------------------------------------------
+
+wire sq_needs_fetch = sq.opcode == SQ_OP_WRITE || sq.opcode == SQ_OP_SEND || sq.opcode == SQ_OP_IMMED;
+
+logic eng_sq_ready;
+wire  fetch_fifo_s_ready;
+
+// a request is taken only when the engine and (if needed) the fetch FIFO both accept it
+assign sq_ready = eng_sq_ready && (!sq_needs_fetch || fetch_fifo_s_ready);
+
+mem_req_t fetch_job_in;
+
+always_comb begin
+    fetch_job_in.addr = sq.local_addr;
+    fetch_job_in.len = sq.len;
+    fetch_job_in.qpn = sq.qpn;
+    fetch_job_in.last = 1'b1;
+end
+
+wire [$bits(mem_req_t)-1:0] fetch_fifo_m_data;
+wire fetch_fifo_m_valid;
+logic fetch_fifo_m_ready;
+
+telconic_sync_fifo #(
+    .WIDTH($bits(mem_req_t)),
+    .DEPTH(16)
+)
+fetch_fifo_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_data(fetch_job_in),
+    .s_valid(sq_valid && eng_sq_ready && sq_needs_fetch),
+    .s_ready(fetch_fifo_s_ready),
+    .m_data(fetch_fifo_m_data),
+    .m_valid(fetch_fifo_m_valid),
+    .m_ready(fetch_fifo_m_ready),
+    .count()
+);
+
+// ---------------------------------------------------------------------------
+// Read job arbitration: READ responses first, then SQ payload
+// ---------------------------------------------------------------------------
+
+mem_req_t eng_rd_req;
+logic     eng_rd_req_valid;
+logic     eng_rd_req_ready;
+
+mem_req_t rd_job;
+logic     rd_job_dest;
+logic     rd_job_valid;
+wire      rd_job_ready;
+
+always_comb begin
+    if (eng_rd_req_valid) begin
+        rd_job = eng_rd_req;
+        rd_job_dest = 1'b1;
+    end else begin
+        rd_job = mem_req_t'(fetch_fifo_m_data);
+        rd_job_dest = 1'b0;
+    end
+    rd_job_valid = eng_rd_req_valid || fetch_fifo_m_valid;
+
+    eng_rd_req_ready = rd_job_ready && eng_rd_req_valid;
+    fetch_fifo_m_ready = rd_job_ready && !eng_rd_req_valid;
+end
+
+// ---------------------------------------------------------------------------
+// DMA client
+// ---------------------------------------------------------------------------
+
+telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1)) axis_sq_data(), axis_rd_rsp(), axis_wr();
+
+mem_req_t wr_job;
+logic     wr_job_valid;
+wire      wr_job_ready;
+
+telconic_dma_client
+dma_client_inst (
+    .clk(clk),
+    .rst(rst),
+
+    .dma_rd_desc_req(dma_rd_desc_req),
+    .dma_rd_desc_sts(dma_rd_desc_sts),
+    .dma_wr_desc_req(dma_wr_desc_req),
+    .dma_wr_desc_sts(dma_wr_desc_sts),
+    .dma_ram_wr(dma_ram_wr),
+    .dma_ram_rd(dma_ram_rd),
+
+    .s_rd_job(rd_job),
+    .s_rd_job_dest(rd_job_dest),
+    .s_rd_job_valid(rd_job_valid),
+    .s_rd_job_ready(rd_job_ready),
+    .m_axis_rd_sq(axis_sq_data),
+    .m_axis_rd_rsp(axis_rd_rsp),
+
+    .s_wr_job(wr_job),
+    .s_wr_job_valid(wr_job_valid),
+    .s_wr_job_ready(wr_job_ready),
+    .s_axis_wr(axis_wr),
+
+    .stat_rd_err(stat_dma_rd_err),
+    .stat_wr_err(stat_dma_wr_err),
+    .stat_wr_trunc(stat_dma_wr_trunc)
+);
+
+// ---------------------------------------------------------------------------
+// Retransmission buffer
+// ---------------------------------------------------------------------------
+
+rt_cmd_t rt_wr_cmd, rt_rd_cmd;
+logic    rt_wr_cmd_valid, rt_wr_cmd_ready, rt_rd_cmd_valid, rt_rd_cmd_ready;
+
+telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1)) axis_rt_wr(), axis_rt_rd();
+
+telconic_retrans_mem #(
+    .SLOT_W(RT_SLOT_W)
+)
+retrans_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_wr_cmd(rt_wr_cmd),
+    .s_wr_cmd_valid(rt_wr_cmd_valid),
+    .s_wr_cmd_ready(rt_wr_cmd_ready),
+    .s_axis_wr(axis_rt_wr),
+    .s_rd_cmd(rt_rd_cmd),
+    .s_rd_cmd_valid(rt_rd_cmd_valid),
+    .s_rd_cmd_ready(rt_rd_cmd_ready),
+    .m_axis_rd(axis_rt_rd)
+);
+
+// ---------------------------------------------------------------------------
+// Congestion control between the network and the engine
+// ---------------------------------------------------------------------------
+
+telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) eng_rx(), eng_tx();
+
+telconic_cc #(
+    .CC_W(CC_W)
+)
+cc_inst (
+    .clk(clk),
+    .rst(rst),
+
+    .s_axis_net_rx(s_axis_net_rx),
+    .m_axis_eng_rx(eng_rx),
+    .s_axis_eng_tx(eng_tx),
+    .m_axis_net_tx(m_axis_net_tx),
+
+    .qp_conn(qp_conn),
+    .qp_conn_fire(qp_conn_valid && qp_conn_ready),
+
+    .tick_us(tick_us_reg),
+    .cfg(cc_cfg),
+    .net_cfg(net_cfg),
+
+    .stat_sel(cc_stat_sel),
+    .stat_rc(cc_stat_rc),
+    .stat_rt(cc_stat_rt),
+    .stat_alpha(cc_stat_alpha),
+    .stat_active(cc_stat_active),
+
+    .stat_ce_rx(stat_ce_rx),
+    .stat_cnp_rx(stat_cnp_rx),
+    .stat_cnp_tx(stat_cnp_tx),
+    .stat_cnp_suppressed(stat_cnp_suppressed),
+    .stat_pacer_stall(stat_pacer_stall)
+);
+
+// ---------------------------------------------------------------------------
+// RoCE engine
+// ---------------------------------------------------------------------------
+
+telconic_roce_engine
+engine_inst (
+    .clk(clk),
+    .rst(rst),
+
+    .s_axis_rx(eng_rx),
+    .m_axis_tx(eng_tx),
+
+    .s_qp_ctx(qp_ctx),
+    .s_qp_ctx_valid(qp_ctx_valid),
+    .s_qp_ctx_ready(qp_ctx_ready),
+    .s_qp_conn(qp_conn),
+    .s_qp_conn_valid(qp_conn_valid),
+    .s_qp_conn_ready(qp_conn_ready),
+    .s_sq(sq),
+    .s_sq_valid(sq_valid && (!sq_needs_fetch || fetch_fifo_s_ready)),
+    .s_sq_ready(eng_sq_ready),
+    .m_cq(cq),
+    .m_cq_valid(cq_valid),
+    .m_cq_ready(cq_ready),
+
+    .s_axis_sq_data(axis_sq_data),
+    .m_rd_req(eng_rd_req),
+    .m_rd_req_valid(eng_rd_req_valid),
+    .m_rd_req_ready(eng_rd_req_ready),
+    .s_axis_rd_rsp(axis_rd_rsp),
+    .m_wr_req(wr_job),
+    .m_wr_req_valid(wr_job_valid),
+    .m_wr_req_ready(wr_job_ready),
+    .m_axis_wr(axis_wr),
+
+    .m_rt_wr_cmd(rt_wr_cmd),
+    .m_rt_wr_cmd_valid(rt_wr_cmd_valid),
+    .m_rt_wr_cmd_ready(rt_wr_cmd_ready),
+    .m_axis_rt_wr(axis_rt_wr),
+    .m_rt_rd_cmd(rt_rd_cmd),
+    .m_rt_rd_cmd_valid(rt_rd_cmd_valid),
+    .m_rt_rd_cmd_ready(rt_rd_cmd_ready),
+    .s_axis_rt_rd(axis_rt_rd),
+
+    .local_ip(net_cfg.local_ip),
+    .local_ip6(net_cfg.local_ip6),
+    .ipv6_en(net_cfg.ipv6_en),
+    .engine_present(engine_present),
+    .stat_ibv_rx(stat_ibv_rx),
+    .stat_ibv_tx(stat_ibv_tx),
+    .stat_crc_drop(stat_crc_drop),
+    .stat_psn_drop(stat_psn_drop),
+    .stat_retrans(stat_retrans)
+);
+
+endmodule
+
+`resetall

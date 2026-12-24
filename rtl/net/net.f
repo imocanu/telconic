@@ -1,0 +1,5 @@
+telconic_net_shim.sv
+telconic_rx_classify.sv
+telconic_eth_strip.sv
+telconic_eth_insert.sv
+telconic_tx_cpl_filter.sv
