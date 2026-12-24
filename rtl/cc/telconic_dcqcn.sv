@@ -18,8 +18,13 @@
  *   back at line rate.
  *
  * Fixed point: rates in Mbit/s, alpha in Q10 (1024 = 1.0), g = 2**-g_shift.
- * Events are handled one per cycle; the per-microsecond timer walk takes
- * N_CC cycles, so N_CC must be well below the clock cycles per microsecond.
+ * CNPs, byte counter events and timer walk steps share one update pipeline:
+ *   s1 read state, s2 multiply and compare, s3 new rate, s4 write back.
+ * The timer walk issues one index per cycle. A CNP or byte counter event is
+ * issued only when no earlier update can still change the state it reads, so
+ * they take four cycles each. The per-microsecond timer walk takes N_CC cycles
+ * plus the pipeline length, so N_CC must be well below the clock cycles per
+ * microsecond.
  */
 
 `resetall
@@ -91,7 +96,7 @@ assign stat_active = active_reg[stat_sel];
 
 wire            cnp_fifo_m_valid;
 wire [CC_W-1:0] cnp_fifo_m_data;
-logic           cnp_fifo_m_ready;
+wire            cnp_fifo_m_ready;
 
 telconic_sync_fifo #(.WIDTH(CC_W), .DEPTH(16))
 cnp_fifo_inst (
@@ -106,7 +111,7 @@ logic           bev_push;
 logic [CC_W-1:0] bev_idx;
 wire            bev_fifo_m_valid;
 wire [CC_W-1:0] bev_fifo_m_data;
-logic           bev_fifo_m_ready;
+wire            bev_fifo_m_ready;
 
 telconic_sync_fifo #(.WIDTH(CC_W), .DEPTH(16))
 bev_fifo_inst (
@@ -124,53 +129,100 @@ function automatic logic [RATE_W-1:0] rate_min(input logic [RATE_W:0] a, input l
     return a > {1'b0, b} ? b : a[RATE_W-1:0];
 endfunction
 
-// rate increase for one index; returns {rc, rt}
-function automatic logic [2*RATE_W-1:0] increase(
-    input logic [RATE_W-1:0] rc,
-    input logic [RATE_W-1:0] rt,
-    input logic [7:0]        ts,
-    input logic [7:0]        bs,
-    input cc_cfg_t           c
-);
-    logic [RATE_W-1:0] rt_n;
-    logic [RATE_W:0]   sum;
-    if (ts < c.stage_f && bs < c.stage_f) begin
-        rt_n = rt;
-    end else if (ts >= c.stage_f && bs >= c.stage_f) begin
-        rt_n = rate_min({1'b0, rt} + {1'b0, c.rate_hai}, c.line_rate);
-    end else begin
-        rt_n = rate_min({1'b0, rt} + {1'b0, c.rate_ai}, c.line_rate);
-    end
-    sum = {1'b0, rt_n} + {1'b0, rc};
-    return {sum[RATE_W:1], rt_n};
-endfunction
-
 // ---------------------------------------------------------------------------
 // Event processing
 // ---------------------------------------------------------------------------
+
+typedef enum logic [1:0] {
+    OP_CNP,     // CNP received
+    OP_BYTES,   // byte counter crossed cfg.byte_b
+    OP_TIMER    // timer walk step
+} op_t;
 
 logic            walk_pending_reg = 1'b0;
 logic            walking_reg = 1'b0;
 logic [CC_W-1:0] walk_idx_reg = '0;
 
-// CNP: Rc * alpha / 2
-wire [CC_W-1:0]          ci = cnp_fifo_m_data;
-wire [RATE_W+ALPHA_W-1:0] rc_alpha = rc_reg[ci] * alpha_reg[ci];
-wire [RATE_W-1:0]         rc_cut = RATE_W'(rc_alpha >> (ALPHA_W));   // alpha/2 in Q10 = >> 11
-wire [RATE_W-1:0]         rc_dec = rc_reg[ci] - rc_cut;
-wire [ALPHA_W-1:0]        alpha_up = alpha_reg[ci] - (alpha_reg[ci] >> cfg.g_shift) + (ALPHA_ONE >> cfg.g_shift);
+// s1: selected operation
+logic            s1_valid_reg = 1'b0;
+op_t             s1_op_reg = OP_CNP;
+logic [CC_W-1:0] s1_idx_reg = '0;
+
+// s2: state of the index
+logic               s2_valid_reg = 1'b0;
+op_t                s2_op_reg = OP_CNP;
+logic [CC_W-1:0]    s2_idx_reg = '0;
+logic [RATE_W-1:0]  s2_rc_reg = '0;
+logic [RATE_W-1:0]  s2_rt_reg = '0;
+logic [ALPHA_W-1:0] s2_alpha_reg = '0;
+logic [15:0]        s2_t_timer_reg = '0;
+logic [15:0]        s2_k_timer_reg = '0;
+logic [7:0]         s2_t_stage_reg = '0;
+logic [7:0]         s2_b_stage_reg = '0;
+
+// s3: products, sums and comparisons
+logic                      s3_valid_reg = 1'b0;
+op_t                       s3_op_reg = OP_CNP;
+logic [CC_W-1:0]           s3_idx_reg = '0;
+logic [RATE_W-1:0]         s3_rc_reg = '0;
+logic [RATE_W+ALPHA_W-1:0] s3_rc_alpha_reg = '0;
+logic [RATE_W-1:0]         s3_rt_reg = '0;
+logic [RATE_W-1:0]         s3_rt_ai_reg = '0;
+logic [RATE_W-1:0]         s3_rt_hai_reg = '0;
+logic                      s3_fast_reg = 1'b0;
+logic                      s3_hyper_reg = 1'b0;
+logic [ALPHA_W-1:0]        s3_alpha_reg = '0;
+logic                      s3_t_expired_reg = 1'b0;
+logic [15:0]               s3_t_timer_reg = '0;
+logic [15:0]               s3_k_timer_reg = '0;
+logic [7:0]                s3_t_stage_reg = '0;
+logic [7:0]                s3_b_stage_reg = '0;
+
+// s4: new state
+logic               s4_valid_reg = 1'b0;
+op_t                s4_op_reg = OP_CNP;
+logic [CC_W-1:0]    s4_idx_reg = '0;
+logic               s4_rate_we_reg = 1'b0;
+logic [RATE_W-1:0]  s4_rc_reg = '0;
+logic [RATE_W-1:0]  s4_rt_reg = '0;
+logic               s4_active_reg = 1'b0;
+logic [ALPHA_W-1:0] s4_alpha_reg = '0;
+logic [15:0]        s4_t_timer_reg = '0;
+logic [15:0]        s4_k_timer_reg = '0;
+logic [7:0]         s4_t_stage_reg = '0;
+logic [7:0]         s4_b_stage_reg = '0;
+
+// an operation in s4 writes back this cycle, before a new one reads in s1
+wire pipe_free = !s1_valid_reg && !s2_valid_reg && !s3_valid_reg;
+
+assign cnp_fifo_m_ready = !walking_reg && pipe_free;
+assign bev_fifo_m_ready = !walking_reg && pipe_free && !cnp_fifo_m_valid;
+
+// s2 logic
+wire [ALPHA_W-1:0] s2_alpha_dn = s2_alpha_reg - (s2_alpha_reg >> cfg.g_shift);
+wire [ALPHA_W-1:0] s2_alpha_up = s2_alpha_dn + (ALPHA_ONE >> cfg.g_shift);
+wire               s2_k_expired = s2_k_timer_reg + 1 >= cfg.timer_k;
+wire               s2_t_expired = s2_t_timer_reg + 1 >= cfg.timer_t;
+
+logic [7:0] s2_t_stage_n;
+logic [7:0] s2_b_stage_n;
 
 always_comb begin
-    cnp_fifo_m_ready = 1'b0;
-    bev_fifo_m_ready = 1'b0;
-    if (!walking_reg) begin
-        if (cnp_fifo_m_valid) begin
-            cnp_fifo_m_ready = 1'b1;
-        end else if (bev_fifo_m_valid) begin
-            bev_fifo_m_ready = 1'b1;
-        end
-    end
+    s2_t_stage_n = s2_t_stage_reg;
+    s2_b_stage_n = s2_b_stage_reg;
+    if (s2_op_reg == OP_TIMER && s2_t_stage_reg != 8'hFF) s2_t_stage_n = s2_t_stage_reg + 1;
+    if (s2_op_reg == OP_BYTES && s2_b_stage_reg != 8'hFF) s2_b_stage_n = s2_b_stage_reg + 1;
 end
+
+// s3 logic
+// CNP: Rc * alpha / 2 (alpha is Q10 and at most 1.0, so the cut is at most Rc / 2)
+wire [RATE_W-1:0] s3_rc_cut = RATE_W'(s3_rc_alpha_reg >> ALPHA_W);
+wire [RATE_W-1:0] s3_rc_dec = s3_rc_reg - s3_rc_cut;
+// increase: Rc = (Rt + Rc) / 2
+wire [RATE_W-1:0] s3_rt_inc = s3_fast_reg ? s3_rt_reg : (s3_hyper_reg ? s3_rt_hai_reg : s3_rt_ai_reg);
+wire [RATE_W:0]   s3_sum = {1'b0, s3_rt_inc} + {1'b0, s3_rc_reg};
+wire [RATE_W-1:0] s3_rc_inc = s3_sum[RATE_W:1];
+wire              s3_at_line = s3_rc_inc >= cfg.line_rate && s3_rt_inc >= cfg.line_rate;
 
 always_ff @(posedge clk) begin
     bev_push <= 1'b0;
@@ -190,68 +242,114 @@ always_ff @(posedge clk) begin
         end
     end
 
+    // select an operation
+    s1_valid_reg <= 1'b0;
+
     if (walking_reg) begin
-        // per-microsecond timers for one index per cycle
-        automatic int w = int'(walk_idx_reg);
-        if (active_reg[w]) begin
-            if (k_timer_reg[w] + 1 >= cfg.timer_k) begin
-                k_timer_reg[w] <= '0;
-                alpha_reg[w] <= alpha_reg[w] - (alpha_reg[w] >> cfg.g_shift);
-            end else begin
-                k_timer_reg[w] <= k_timer_reg[w] + 1;
-            end
-
-            if (t_timer_reg[w] + 1 >= cfg.timer_t) begin
-                logic [2*RATE_W-1:0] inc;
-                logic [7:0] ts_n;
-                ts_n = t_stage_reg[w] == 8'hFF ? 8'hFF : t_stage_reg[w] + 1;
-                inc = increase(rc_reg[w], rt_reg[w], ts_n, b_stage_reg[w], cfg);
-                t_timer_reg[w] <= '0;
-                t_stage_reg[w] <= ts_n;
-                rc_reg[w] <= inc[2*RATE_W-1:RATE_W];
-                rt_reg[w] <= inc[RATE_W-1:0];
-                if (inc[2*RATE_W-1:RATE_W] >= cfg.line_rate && inc[RATE_W-1:0] >= cfg.line_rate) begin
-                    rc_reg[w] <= cfg.line_rate;
-                    active_reg[w] <= 1'b0;
-                end
-            end else begin
-                t_timer_reg[w] <= t_timer_reg[w] + 1;
-            end
-        end
-
+        // per-microsecond timers, one index per cycle
+        s1_valid_reg <= 1'b1;
+        s1_op_reg <= OP_TIMER;
+        s1_idx_reg <= walk_idx_reg;
         walk_idx_reg <= walk_idx_reg + 1;
         if (walk_idx_reg == CC_W'(N_CC-1)) begin
             walking_reg <= 1'b0;
         end
-    end else if (cnp_fifo_m_valid) begin
-        rt_reg[ci] <= rc_reg[ci];
-        rc_reg[ci] <= (rc_dec < cfg.min_rate || rc_cut > rc_reg[ci]) ? cfg.min_rate : rc_dec;
-        alpha_reg[ci] <= alpha_up > ALPHA_ONE ? ALPHA_ONE : alpha_up;
-        t_timer_reg[ci] <= '0;
-        k_timer_reg[ci] <= '0;
-        bytes_reg[ci] <= '0;
-        t_stage_reg[ci] <= '0;
-        b_stage_reg[ci] <= '0;
-        active_reg[ci] <= 1'b1;
-    end else if (bev_fifo_m_valid) begin
-        automatic int bi = int'(bev_fifo_m_data);
-        if (active_reg[bi]) begin
-            logic [2*RATE_W-1:0] inc;
-            logic [7:0] bs_n;
-            bs_n = b_stage_reg[bi] == 8'hFF ? 8'hFF : b_stage_reg[bi] + 1;
-            inc = increase(rc_reg[bi], rt_reg[bi], t_stage_reg[bi], bs_n, cfg);
-            b_stage_reg[bi] <= bs_n;
-            rc_reg[bi] <= inc[2*RATE_W-1:RATE_W];
-            rt_reg[bi] <= inc[RATE_W-1:0];
-            if (inc[2*RATE_W-1:RATE_W] >= cfg.line_rate && inc[RATE_W-1:0] >= cfg.line_rate) begin
-                rc_reg[bi] <= cfg.line_rate;
-                active_reg[bi] <= 1'b0;
-            end
+    end else if (pipe_free) begin
+        if (cnp_fifo_m_valid) begin
+            s1_valid_reg <= 1'b1;
+            s1_op_reg <= OP_CNP;
+            s1_idx_reg <= cnp_fifo_m_data;
+        end else if (bev_fifo_m_valid) begin
+            s1_valid_reg <= 1'b1;
+            s1_op_reg <= OP_BYTES;
+            s1_idx_reg <= bev_fifo_m_data;
+        end else if (walk_pending_reg) begin
+            walk_pending_reg <= tick_us;
+            walking_reg <= 1'b1;
+            walk_idx_reg <= '0;
         end
-    end else if (walk_pending_reg) begin
-        walk_pending_reg <= tick_us;
-        walking_reg <= 1'b1;
-        walk_idx_reg <= '0;
+    end
+
+    // s1: read; timers and byte counter events only matter while rate limited
+    s2_valid_reg <= s1_valid_reg && (s1_op_reg == OP_CNP || active_reg[s1_idx_reg]);
+    s2_op_reg <= s1_op_reg;
+    s2_idx_reg <= s1_idx_reg;
+    s2_rc_reg <= rc_reg[s1_idx_reg];
+    s2_rt_reg <= rt_reg[s1_idx_reg];
+    s2_alpha_reg <= alpha_reg[s1_idx_reg];
+    s2_t_timer_reg <= t_timer_reg[s1_idx_reg];
+    s2_k_timer_reg <= k_timer_reg[s1_idx_reg];
+    s2_t_stage_reg <= t_stage_reg[s1_idx_reg];
+    s2_b_stage_reg <= b_stage_reg[s1_idx_reg];
+
+    // s2: multiply, add and compare
+    s3_valid_reg <= s2_valid_reg;
+    s3_op_reg <= s2_op_reg;
+    s3_idx_reg <= s2_idx_reg;
+    s3_rc_reg <= s2_rc_reg;
+    s3_rc_alpha_reg <= s2_rc_reg * s2_alpha_reg;
+    s3_rt_reg <= s2_rt_reg;
+    s3_rt_ai_reg <= rate_min({1'b0, s2_rt_reg} + {1'b0, cfg.rate_ai}, cfg.line_rate);
+    s3_rt_hai_reg <= rate_min({1'b0, s2_rt_reg} + {1'b0, cfg.rate_hai}, cfg.line_rate);
+    s3_fast_reg <= s2_t_stage_n < cfg.stage_f && s2_b_stage_n < cfg.stage_f;
+    s3_hyper_reg <= s2_t_stage_n >= cfg.stage_f && s2_b_stage_n >= cfg.stage_f;
+    if (s2_op_reg == OP_CNP) begin
+        s3_alpha_reg <= s2_alpha_up > ALPHA_ONE ? ALPHA_ONE : s2_alpha_up;
+    end else begin
+        s3_alpha_reg <= s2_k_expired ? s2_alpha_dn : s2_alpha_reg;
+    end
+    s3_t_expired_reg <= s2_t_expired;
+    s3_t_timer_reg <= s2_t_expired ? '0 : s2_t_timer_reg + 1;
+    s3_k_timer_reg <= s2_k_expired ? '0 : s2_k_timer_reg + 1;
+    s3_t_stage_reg <= s2_t_expired ? s2_t_stage_n : s2_t_stage_reg;
+    s3_b_stage_reg <= s2_b_stage_n;
+
+    // s3: new rates
+    s4_valid_reg <= s3_valid_reg;
+    s4_op_reg <= s3_op_reg;
+    s4_idx_reg <= s3_idx_reg;
+    s4_rate_we_reg <= s3_op_reg != OP_TIMER || s3_t_expired_reg;
+    if (s3_op_reg == OP_CNP) begin
+        s4_rt_reg <= s3_rc_reg;
+        s4_rc_reg <= s3_rc_dec < cfg.min_rate ? cfg.min_rate : s3_rc_dec;
+        s4_active_reg <= 1'b1;
+    end else begin
+        s4_rt_reg <= s3_rt_inc;
+        s4_rc_reg <= s3_at_line ? cfg.line_rate : s3_rc_inc;
+        s4_active_reg <= !s3_at_line;
+    end
+    s4_alpha_reg <= s3_alpha_reg;
+    s4_t_timer_reg <= s3_t_timer_reg;
+    s4_k_timer_reg <= s3_k_timer_reg;
+    s4_t_stage_reg <= s3_t_stage_reg;
+    s4_b_stage_reg <= s3_b_stage_reg;
+
+    // s4: write back
+    if (s4_valid_reg) begin
+        if (s4_rate_we_reg) begin
+            rc_reg[s4_idx_reg] <= s4_rc_reg;
+            rt_reg[s4_idx_reg] <= s4_rt_reg;
+            active_reg[s4_idx_reg] <= s4_active_reg;
+        end
+        case (s4_op_reg)
+            OP_CNP: begin
+                alpha_reg[s4_idx_reg] <= s4_alpha_reg;
+                t_timer_reg[s4_idx_reg] <= '0;
+                k_timer_reg[s4_idx_reg] <= '0;
+                bytes_reg[s4_idx_reg] <= '0;
+                t_stage_reg[s4_idx_reg] <= '0;
+                b_stage_reg[s4_idx_reg] <= '0;
+            end
+            OP_BYTES: begin
+                b_stage_reg[s4_idx_reg] <= s4_b_stage_reg;
+            end
+            default: begin
+                alpha_reg[s4_idx_reg] <= s4_alpha_reg;
+                t_timer_reg[s4_idx_reg] <= s4_t_timer_reg;
+                k_timer_reg[s4_idx_reg] <= s4_k_timer_reg;
+                t_stage_reg[s4_idx_reg] <= s4_t_stage_reg;
+            end
+        endcase
     end
 
     // new connection: start at line rate, not limited
@@ -265,11 +363,20 @@ always_ff @(posedge clk) begin
         t_stage_reg[qp_reset_idx] <= '0;
         b_stage_reg[qp_reset_idx] <= '0;
         active_reg[qp_reset_idx] <= 1'b0;
+
+        // drop updates in flight for this index, they use its old state
+        if (s1_idx_reg == qp_reset_idx) s2_valid_reg <= 1'b0;
+        if (s2_idx_reg == qp_reset_idx) s3_valid_reg <= 1'b0;
+        if (s3_idx_reg == qp_reset_idx) s4_valid_reg <= 1'b0;
     end
 
     if (rst || !cfg.rp_en) begin
         walk_pending_reg <= 1'b0;
         walking_reg <= 1'b0;
+        s1_valid_reg <= 1'b0;
+        s2_valid_reg <= 1'b0;
+        s3_valid_reg <= 1'b0;
+        s4_valid_reg <= 1'b0;
         for (int n = 0; n < N_CC; n++) begin
             rc_reg[n] <= cfg.line_rate;
             rt_reg[n] <= cfg.line_rate;
