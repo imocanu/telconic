@@ -28,8 +28,9 @@
 
 ## 🔄 Architecture
 
-    🔌 MAC ─► classifier ─┬─► NIC core ──────────────► PCIe DMA ─► 🖥️ Host
-                          └─► RoCE path ─► DCQCN ─► RoCE engine ─┘
+<p align="center">
+  <img src="docs/block_diagram.svg" alt="Block diagram of the main telconic modules">
+</p>
 
 ## ⚙️ Status
 
