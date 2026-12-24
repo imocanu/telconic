@@ -15,9 +15,20 @@ Authors:
 
 /*
  * telconic NIC transmit datapath
+ *
+ * Packets move through a ring of SLOT_CNT slots, each with its own SLOT_SIZE
+ * bytes of buffer RAM.  Host reads may finish in any order; packets are
+ * transmitted, and completions are returned, in descriptor order.
+ *
+ * Descriptor lengths above SLOT_SIZE are truncated to SLOT_SIZE.
  */
 module telconic_nic_tx #(
     parameter WQN_W = 5,
+
+    // Packets in flight (power of 2)
+    parameter SLOT_CNT = 8,
+    // Buffer size per packet (power of 2)
+    parameter SLOT_SIZE = 4096,
 
     parameter logic PTP_TS_EN = 1'b1,
     parameter logic PTP_TS_FMT_TOD = 1'b0
@@ -50,6 +61,19 @@ module telconic_nic_tx #(
 
 localparam RAM_ADDR_W = 16;
 
+localparam SLOT_AW = $clog2(SLOT_CNT);
+localparam CL_SLOT_SIZE = $clog2(SLOT_SIZE);
+
+// check configuration
+if (SLOT_CNT < 2 || 2**SLOT_AW != SLOT_CNT || 2**CL_SLOT_SIZE != SLOT_SIZE)
+    $fatal(0, "Error: SLOT_CNT and SLOT_SIZE must be powers of 2 (instance %m)");
+
+if (SLOT_AW+CL_SLOT_SIZE > RAM_ADDR_W || SLOT_AW+CL_SLOT_SIZE > dma_rd_desc_req.DST_ADDR_W)
+    $fatal(0, "Error: RAM address width not sufficient for packet slots (instance %m)");
+
+if (dma_rd_desc_req.TAG_W < SLOT_AW)
+    $fatal(0, "Error: DMA tag width not sufficient for packet slots (instance %m)");
+
 typedef enum logic [2:0] {
     QTYPE_EQ,
     QTYPE_CQ,
@@ -73,14 +97,36 @@ telconic_dma_desc_if #(
     .USER_W(1)
 ) dma_desc();
 
-typedef enum logic [1:0] {
-    STATE_IDLE,
-    STATE_READ_DESC,
-    STATE_READ_DATA,
-    STATE_TX_DATA
-} state_t;
+// slot ring pointers, in the order a packet passes them
+logic [SLOT_AW+1-1:0] slot_desc_ptr_reg = '0;   // descriptor stored
+logic [SLOT_AW+1-1:0] slot_read_ptr_reg = '0;   // host read issued
+logic [SLOT_AW+1-1:0] slot_stream_ptr_reg = '0; // transmit started
+logic [SLOT_AW+1-1:0] slot_ts_ptr_reg = '0;     // transmit completion received
+logic [SLOT_AW+1-1:0] slot_finish_ptr_reg = '0; // completion sent, slot free
 
-state_t state_reg = STATE_IDLE;
+wire [SLOT_AW-1:0] slot_desc_idx = slot_desc_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_read_idx = slot_read_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_stream_idx = slot_stream_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_ts_idx = slot_ts_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_finish_idx = slot_finish_ptr_reg[SLOT_AW-1:0];
+
+logic [SLOT_CNT-1:0] slot_data_valid_reg = '0;
+logic [63:0] slot_addr_reg[SLOT_CNT] = '{default: '0};
+logic [15:0] slot_len_reg[SLOT_CNT] = '{default: '0};
+logic [m_axis_cpl.DEST_W-1:0] slot_cqn_reg[SLOT_CNT] = '{default: '0};
+logic [95:0] slot_ts_reg[SLOT_CNT] = '{default: '0};
+
+// slots in use or reserved by an outstanding descriptor request
+logic [SLOT_AW+1-1:0] slot_rsvd_cnt_reg = '0;
+// outstanding descriptor requests
+logic [SLOT_AW+1-1:0] desc_req_cnt_reg = '0;
+// last descriptor request failed; poll with one request at a time
+logic desc_poll_reg = 1'b1;
+
+logic desc_req_start;
+logic desc_done;
+logic desc_error;
+logic slot_finish;
 
 logic m_axis_desc_req_tvalid_reg = 1'b0;
 logic [WQN_W-1:0] m_axis_desc_req_tdest_reg = '0;
@@ -104,6 +150,7 @@ if (PTP_TS_EN) begin
 
         assign tx_cpl_ptp_ts = tx_cpl.tdata;
         assign tx_cpl_valid = tx_cpl.tvalid;
+        assign tx_cpl.tready = 1'b1;
 
     end else begin
 
@@ -154,13 +201,23 @@ end else begin
 
     assign tx_cpl_ptp_ts = '0;
     assign tx_cpl_valid = tx_cpl.tvalid;
+    assign tx_cpl.tready = 1'b1;
 
 end
+
+// Slots are reserved before requesting descriptors, so descriptors can always
+// be accepted and never block the descriptor path shared with RX
+assign desc_req_start = (!m_axis_desc_req_tvalid_reg || m_axis_desc_req.tready)
+    && slot_rsvd_cnt_reg != (SLOT_AW+1)'(SLOT_CNT)
+    && (!desc_poll_reg || desc_req_cnt_reg == 0);
+assign desc_done = s_axis_desc.tvalid && s_axis_desc.tready;
+assign desc_error = desc_done && s_axis_desc.tuser[0];
+assign slot_finish = slot_finish_ptr_reg != slot_ts_ptr_reg && (!m_axis_cpl.tvalid || m_axis_cpl.tready);
 
 always_ff @(posedge clk) begin
     m_axis_desc_req_tvalid_reg <= m_axis_desc_req_tvalid_reg && !m_axis_desc_req.tready;
 
-    s_axis_desc.tready <= 1'b0;
+    s_axis_desc.tready <= 1'b1;
 
     dma_rd_desc_req.req_src_sel <= '0;
     dma_rd_desc_req.req_src_asid <= '0;
@@ -168,7 +225,6 @@ always_ff @(posedge clk) begin
     dma_rd_desc_req.req_dst_asid <= '0;
     dma_rd_desc_req.req_imm <= '0;
     dma_rd_desc_req.req_imm_en <= '0;
-    dma_rd_desc_req.req_tag <= '0;
     dma_rd_desc_req.req_id <= '0;
     dma_rd_desc_req.req_dest <= '0;
     dma_rd_desc_req.req_user <= '0;
@@ -181,7 +237,7 @@ always_ff @(posedge clk) begin
     dma_desc.req_dst_asid <= '0;
     dma_desc.req_imm <= '0;
     dma_desc.req_imm_en <= '0;
-    dma_desc.req_tag <= '0;
+    dma_desc.req_tag <= '0; // transmitted in order, status not used
     dma_desc.req_id <= '0;
     dma_desc.req_dest <= '0;
     dma_desc.req_user <= '0;
@@ -193,60 +249,87 @@ always_ff @(posedge clk) begin
     m_axis_cpl.tlast <= 1'b1;
     m_axis_cpl.tvalid <= m_axis_cpl.tvalid && !m_axis_cpl.tready;
 
-    case (state_reg)
-        STATE_IDLE: begin
-            m_axis_desc_req_tvalid_reg <= 1'b1;
-            m_axis_desc_req_tdest_reg <= tx_queue;
-            m_axis_desc_req_tuser_reg <= QTYPE_SQ;
+    // request descriptors
+    if (desc_req_start) begin
+        m_axis_desc_req_tvalid_reg <= 1'b1;
+        m_axis_desc_req_tdest_reg <= tx_queue;
+        m_axis_desc_req_tuser_reg <= QTYPE_SQ;
+    end
 
-            state_reg <= STATE_READ_DESC;
+    desc_req_cnt_reg <= desc_req_cnt_reg + (SLOT_AW+1)'(desc_req_start) - (SLOT_AW+1)'(desc_done);
+    slot_rsvd_cnt_reg <= slot_rsvd_cnt_reg + (SLOT_AW+1)'(desc_req_start) - (SLOT_AW+1)'(desc_error) - (SLOT_AW+1)'(slot_finish);
+
+    // store descriptors; a failed request does not use a slot
+    if (desc_done) begin
+        desc_poll_reg <= desc_error;
+
+        slot_addr_reg[slot_desc_idx] <= s_axis_desc.tdata[127:64];
+        if (s_axis_desc.tdata[47:32] > 16'(SLOT_SIZE)) begin
+            slot_len_reg[slot_desc_idx] <= 16'(SLOT_SIZE);
+        end else begin
+            slot_len_reg[slot_desc_idx] <= s_axis_desc.tdata[47:32];
         end
-        STATE_READ_DESC: begin
-            s_axis_desc.tready <= 1'b1;
+        slot_cqn_reg[slot_desc_idx] <= s_axis_desc.tdest; // CQN
 
-            dma_rd_desc_req.req_src_addr <= s_axis_desc.tdata[127:64];
-            dma_rd_desc_req.req_dst_addr <= '0;
-            dma_rd_desc_req.req_len <= 20'(s_axis_desc.tdata[47:32]);
-
-            dma_desc.req_src_addr <= '0;
-            dma_desc.req_len <= s_axis_desc.tdata[47:32];
-
-            m_axis_cpl.tdata[47:32] <= s_axis_desc.tdata[47:32];
-
-            m_axis_cpl.tdest <= s_axis_desc.tdest; // CQN
-
-            if (s_axis_desc.tvalid && s_axis_desc.tready) begin
-                if (s_axis_desc.tuser) begin
-                    // failed to read desc
-                    state_reg <= STATE_IDLE;
-                end else begin
-                    dma_rd_desc_req.req_valid <= 1'b1;
-                    state_reg <= STATE_READ_DATA;
-                end
-            end
+        if (!desc_error) begin
+            slot_desc_ptr_reg <= slot_desc_ptr_reg + 1;
         end
-        STATE_READ_DATA: begin
-            if (dma_rd_desc_sts.sts_valid) begin
-                dma_desc.req_valid <= 1'b1;
-                state_reg <= STATE_TX_DATA;
-            end
-        end
-        STATE_TX_DATA: begin
-            m_axis_cpl.tdata[127:112] <= tx_cpl_ptp_ts[63:48]; // sec
-            m_axis_cpl.tdata[95:64]   <= tx_cpl_ptp_ts[47:16]; // ns
-            m_axis_cpl.tdata[111:96]  <= tx_cpl_ptp_ts[15:0];  // fns
-            if (tx_cpl_valid) begin
-                m_axis_cpl.tvalid <= 1'b1;
-                state_reg <= STATE_IDLE;
-            end
-        end
-        default: begin
-            state_reg <= STATE_IDLE;
-        end
-    endcase
+    end
+
+    // read packet data from host
+    if (slot_read_ptr_reg != slot_desc_ptr_reg && (!dma_rd_desc_req.req_valid || dma_rd_desc_req.req_ready)) begin
+        dma_rd_desc_req.req_src_addr <= slot_addr_reg[slot_read_idx];
+        dma_rd_desc_req.req_dst_addr <= RAM_ADDR_W'({slot_read_idx, {CL_SLOT_SIZE{1'b0}}});
+        dma_rd_desc_req.req_len <= 20'(slot_len_reg[slot_read_idx]);
+        dma_rd_desc_req.req_tag <= slot_read_idx;
+        dma_rd_desc_req.req_valid <= 1'b1;
+
+        slot_read_ptr_reg <= slot_read_ptr_reg + 1;
+    end
+
+    // transmit in order, once the data is in the buffer
+    if (slot_data_valid_reg[slot_stream_idx] && (!dma_desc.req_valid || dma_desc.req_ready)) begin
+        dma_desc.req_src_addr <= RAM_ADDR_W'({slot_stream_idx, {CL_SLOT_SIZE{1'b0}}});
+        dma_desc.req_len <= slot_len_reg[slot_stream_idx];
+        dma_desc.req_valid <= 1'b1;
+
+        slot_data_valid_reg[slot_stream_idx] <= 1'b0;
+        slot_stream_ptr_reg <= slot_stream_ptr_reg + 1;
+    end
+
+    if (dma_rd_desc_sts.sts_valid) begin
+        slot_data_valid_reg[dma_rd_desc_sts.sts_tag[SLOT_AW-1:0]] <= 1'b1;
+    end
+
+    // transmit completions arrive in transmit order
+    if (tx_cpl_valid && slot_ts_ptr_reg != slot_stream_ptr_reg) begin
+        slot_ts_reg[slot_ts_idx] <= tx_cpl_ptp_ts;
+        slot_ts_ptr_reg <= slot_ts_ptr_reg + 1;
+    end
+
+    // return completions
+    if (slot_finish) begin
+        m_axis_cpl.tdata <= '0;
+        m_axis_cpl.tdata[47:32]   <= slot_len_reg[slot_finish_idx];
+        m_axis_cpl.tdata[127:112] <= slot_ts_reg[slot_finish_idx][63:48]; // sec
+        m_axis_cpl.tdata[95:64]   <= slot_ts_reg[slot_finish_idx][47:16]; // ns
+        m_axis_cpl.tdata[111:96]  <= slot_ts_reg[slot_finish_idx][15:0];  // fns
+        m_axis_cpl.tdest <= slot_cqn_reg[slot_finish_idx]; // CQN
+        m_axis_cpl.tvalid <= 1'b1;
+
+        slot_finish_ptr_reg <= slot_finish_ptr_reg + 1;
+    end
 
     if (rst) begin
-        state_reg <= STATE_IDLE;
+        slot_desc_ptr_reg <= '0;
+        slot_read_ptr_reg <= '0;
+        slot_stream_ptr_reg <= '0;
+        slot_ts_ptr_reg <= '0;
+        slot_finish_ptr_reg <= '0;
+        slot_data_valid_reg <= '0;
+        slot_rsvd_cnt_reg <= '0;
+        desc_req_cnt_reg <= '0;
+        desc_poll_reg <= 1'b1;
 
         m_axis_desc_req_tvalid_reg <= 1'b0;
         s_axis_desc.tready <= 1'b0;
@@ -264,7 +347,7 @@ telconic_dma_ram_if #(
 ) dma_ram_rd();
 
 telconic_dma_psdpram #(
-    .SIZE(4096),
+    .SIZE(SLOT_CNT*SLOT_SIZE),
     .PIPELINE(2)
 )
 ram_inst (
