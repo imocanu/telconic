@@ -190,13 +190,22 @@ always_ff @(posedge mac_rx_clk) begin
     end
 end
 
-wire [7:0] pfc_req_rx = pfc_xoff_reg ? 8'(1) << rx_cfg_sync_2_reg.pfc_prio : 8'd0;
+// decode into registers, so that the synchronizer inputs cannot glitch
+logic [7:0] pfc_req_rx_reg = '0;
+
+always_ff @(posedge mac_rx_clk) begin
+    pfc_req_rx_reg <= pfc_xoff_reg ? 8'(1) << rx_cfg_sync_2_reg.pfc_prio : 8'd0;
+
+    if (mac_rx_rst) begin
+        pfc_req_rx_reg <= '0;
+    end
+end
 
 (* ASYNC_REG = "TRUE" *) logic [7:0] pfc_sync_1_reg = '0;
 (* ASYNC_REG = "TRUE" *) logic [7:0] pfc_sync_2_reg = '0;
 
 always_ff @(posedge mac_tx_clk) begin
-    pfc_sync_1_reg <= pfc_req_rx;
+    pfc_sync_1_reg <= pfc_req_rx_reg;
     pfc_sync_2_reg <= pfc_sync_1_reg;
 
     if (mac_tx_rst) begin
