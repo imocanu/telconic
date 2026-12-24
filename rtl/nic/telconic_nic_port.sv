@@ -558,7 +558,7 @@ telconic_axis_async_fifo_adapter #(
     .USER_BAD_FRAME_MASK(1'b1),
     .DROP_OVERSIZE_FRAME(1),
     .DROP_BAD_FRAME(1),
-    .DROP_WHEN_FULL(1)
+    .DROP_WHEN_FULL(0) // TX waits for one completion per packet, so packets must not be lost
 )
 tx_fifo (
     /*

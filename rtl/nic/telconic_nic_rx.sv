@@ -15,9 +15,20 @@ Authors:
 
 /*
  * telconic NIC receive datapath
+ *
+ * Packets move through a ring of SLOT_CNT slots, each with its own SLOT_SIZE
+ * bytes of buffer RAM.  Host writes may finish in any order; descriptors are
+ * used, and completions are returned, in receive order.
+ *
+ * Packets are truncated to SLOT_SIZE, and dropped if no descriptor is available.
  */
 module telconic_nic_rx #(
     parameter WQN_W = 5,
+
+    // Packets in flight (power of 2)
+    parameter SLOT_CNT = 8,
+    // Buffer size per packet (power of 2)
+    parameter SLOT_SIZE = 4096,
 
     parameter logic PTP_TS_EN = 1'b1,
     parameter logic PTP_TS_FMT_TOD = 1'b0
@@ -49,6 +60,19 @@ module telconic_nic_rx #(
 
 localparam RAM_ADDR_W = 16;
 
+localparam SLOT_AW = $clog2(SLOT_CNT);
+localparam CL_SLOT_SIZE = $clog2(SLOT_SIZE);
+
+// check configuration
+if (SLOT_CNT < 2 || 2**SLOT_AW != SLOT_CNT || 2**CL_SLOT_SIZE != SLOT_SIZE)
+    $fatal(0, "Error: SLOT_CNT and SLOT_SIZE must be powers of 2 (instance %m)");
+
+if (SLOT_AW+CL_SLOT_SIZE > RAM_ADDR_W || SLOT_AW+CL_SLOT_SIZE > dma_wr_desc_req.SRC_ADDR_W)
+    $fatal(0, "Error: RAM address width not sufficient for packet slots (instance %m)");
+
+if (dma_wr_desc_req.TAG_W < SLOT_AW)
+    $fatal(0, "Error: DMA tag width not sufficient for packet slots (instance %m)");
+
 typedef enum logic [2:0] {
     QTYPE_EQ,
     QTYPE_CQ,
@@ -65,21 +89,36 @@ telconic_dma_desc_if #(
     .DST_ASID_EN(1'b0),
     .IMM_EN(1'b0),
     .LEN_W(16),
-    .TAG_W(1),
+    .TAG_W(SLOT_AW),
     .ID_EN(0),
     .DEST_EN(0),
     .USER_EN(1),
     .USER_W(rx_data.USER_W)
 ) dma_desc();
 
-typedef enum logic [1:0] {
-    STATE_IDLE,
-    STATE_RX_DATA,
-    STATE_READ_DESC,
-    STATE_WRITE_DATA
-} state_t;
+// slot ring pointers, in the order a packet passes them
+logic [SLOT_AW+1-1:0] slot_start_ptr_reg = '0;  // buffer given to stream sink
+logic [SLOT_AW+1-1:0] slot_frame_ptr_reg = '0;  // frame received
+logic [SLOT_AW+1-1:0] slot_req_ptr_reg = '0;    // descriptor requested
+logic [SLOT_AW+1-1:0] slot_desc_ptr_reg = '0;   // descriptor stored
+logic [SLOT_AW+1-1:0] slot_write_ptr_reg = '0;  // host write issued (or frame dropped)
+logic [SLOT_AW+1-1:0] slot_finish_ptr_reg = '0; // completion sent, slot free
 
-state_t state_reg = STATE_IDLE;
+// timestamps arrive in receive order, one or more cycles after the frame
+logic [SLOT_AW-1:0] slot_ts_idx_reg = '0;
+
+wire [SLOT_AW-1:0] slot_start_idx = slot_start_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_desc_idx = slot_desc_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_write_idx = slot_write_ptr_reg[SLOT_AW-1:0];
+wire [SLOT_AW-1:0] slot_finish_idx = slot_finish_ptr_reg[SLOT_AW-1:0];
+
+logic [SLOT_CNT-1:0] slot_done_reg = '0;
+logic [SLOT_CNT-1:0] slot_drop_reg = '0;
+logic [15:0] slot_len_reg[SLOT_CNT] = '{default: '0};
+logic [63:0] slot_addr_reg[SLOT_CNT] = '{default: '0};
+logic [15:0] slot_buf_len_reg[SLOT_CNT] = '{default: '0};
+logic [m_axis_cpl.DEST_W-1:0] slot_cqn_reg[SLOT_CNT] = '{default: '0};
+logic [95:0] slot_ts_reg[SLOT_CNT] = '{default: '0};
 
 logic m_axis_desc_req_tvalid_reg = 1'b0;
 logic [WQN_W-1:0] m_axis_desc_req_tdest_reg = '0;
@@ -91,7 +130,7 @@ assign m_axis_desc_req.tstrb = '0;
 assign m_axis_desc_req.tlast = 1'b1;
 assign m_axis_desc_req.tvalid = m_axis_desc_req_tvalid_reg;
 assign m_axis_desc_req.tid = '0;
-assign m_axis_desc_req.tdest = rx_queue;
+assign m_axis_desc_req.tdest = m_axis_desc_req_tdest_reg;
 assign m_axis_desc_req.tuser = m_axis_desc_req_tuser_reg;
 
 wire [95:0] rx_ptp_ts;
@@ -175,7 +214,8 @@ end
 always_ff @(posedge clk) begin
     m_axis_desc_req_tvalid_reg <= m_axis_desc_req_tvalid_reg && !m_axis_desc_req.tready;
 
-    s_axis_desc.tready <= 1'b0;
+    // a slot is waiting for every requested descriptor
+    s_axis_desc.tready <= 1'b1;
 
     dma_wr_desc_req.req_src_sel <= '0;
     dma_wr_desc_req.req_src_asid <= '0;
@@ -183,7 +223,6 @@ always_ff @(posedge clk) begin
     dma_wr_desc_req.req_dst_asid <= '0;
     dma_wr_desc_req.req_imm <= '0;
     dma_wr_desc_req.req_imm_en <= '0;
-    dma_wr_desc_req.req_tag <= '0;
     dma_wr_desc_req.req_id <= '0;
     dma_wr_desc_req.req_dest <= '0;
     dma_wr_desc_req.req_user <= '0;
@@ -192,13 +231,11 @@ always_ff @(posedge clk) begin
     dma_desc.req_src_addr <= '0;
     dma_desc.req_src_sel <= '0;
     dma_desc.req_src_asid <= '0;
-    dma_desc.req_dst_addr <= '0;
     dma_desc.req_dst_sel <= '0;
     dma_desc.req_dst_asid <= '0;
     dma_desc.req_imm <= '0;
     dma_desc.req_imm_en <= '0;
-    dma_desc.req_len <= 4096;
-    dma_desc.req_tag <= '0;
+    dma_desc.req_len <= 16'(SLOT_SIZE);
     dma_desc.req_id <= '0;
     dma_desc.req_dest <= '0;
     dma_desc.req_user <= '0;
@@ -210,62 +247,95 @@ always_ff @(posedge clk) begin
     m_axis_cpl.tlast <= 1'b1;
     m_axis_cpl.tvalid <= m_axis_cpl.tvalid && !m_axis_cpl.tready;
 
-    if (rx_ptp_ts_valid) begin
-        m_axis_cpl.tdata[127:112] <= rx_ptp_ts[63:48]; // sec
-        m_axis_cpl.tdata[95:64]   <= rx_ptp_ts[47:16]; // ns
-        m_axis_cpl.tdata[111:96]  <= rx_ptp_ts[15:0];  // fns
+    // hand free buffers to the stream sink
+    if ((slot_start_ptr_reg ^ slot_finish_ptr_reg) != {1'b1, {SLOT_AW{1'b0}}} && (!dma_desc.req_valid || dma_desc.req_ready)) begin
+        dma_desc.req_dst_addr <= RAM_ADDR_W'({slot_start_idx, {CL_SLOT_SIZE{1'b0}}});
+        dma_desc.req_tag <= slot_start_idx;
+        dma_desc.req_valid <= 1'b1;
+
+        slot_done_reg[slot_start_idx] <= 1'b0;
+        slot_drop_reg[slot_start_idx] <= 1'b0;
+
+        slot_start_ptr_reg <= slot_start_ptr_reg + 1;
     end
 
-    case (state_reg)
-        STATE_IDLE: begin
-            dma_desc.req_valid <= 1'b1;
-            state_reg <= STATE_RX_DATA;
-        end
-        STATE_RX_DATA: begin
-            dma_wr_desc_req.req_len <= 20'(dma_desc.sts_len);
-            m_axis_cpl.tdata[47:32] <= 16'(dma_desc.sts_len);
-            if (dma_desc.sts_valid) begin
-                m_axis_desc_req_tvalid_reg <= 1'b1;
-                m_axis_desc_req_tdest_reg <= rx_queue;
-                m_axis_desc_req_tuser_reg <= QTYPE_RQ;
-                state_reg <= STATE_READ_DESC;
-            end
-        end
-        STATE_READ_DESC: begin
-            s_axis_desc.tready <= 1'b1;
+    // store frame length and timestamp; the sink finishes frames in order
+    if (dma_desc.sts_valid) begin
+        slot_len_reg[dma_desc.sts_tag] <= dma_desc.sts_len;
+        slot_frame_ptr_reg <= slot_frame_ptr_reg + 1;
+    end
 
-            dma_wr_desc_req.req_src_addr <= '0;
-            dma_wr_desc_req.req_dst_addr <= s_axis_desc.tdata[127:64];
+    if (rx_ptp_ts_valid) begin
+        slot_ts_reg[slot_ts_idx_reg] <= rx_ptp_ts;
+        slot_ts_idx_reg <= slot_ts_idx_reg + 1;
+    end
 
-            m_axis_cpl.tdest <= s_axis_desc.tdest; // CQN
+    // request one descriptor per received frame
+    if (slot_req_ptr_reg != slot_frame_ptr_reg && (!m_axis_desc_req_tvalid_reg || m_axis_desc_req.tready)) begin
+        m_axis_desc_req_tvalid_reg <= 1'b1;
+        m_axis_desc_req_tdest_reg <= rx_queue;
+        m_axis_desc_req_tuser_reg <= QTYPE_RQ;
 
-            if (s_axis_desc.tvalid && s_axis_desc.tready) begin
-                if (dma_wr_desc_req.req_len > 20'(s_axis_desc.tdata[47:32])) begin
-                    dma_wr_desc_req.req_len <= 20'(s_axis_desc.tdata[47:32]);
-                end
+        slot_req_ptr_reg <= slot_req_ptr_reg + 1;
+    end
 
-                if (s_axis_desc.tuser) begin
-                    // failed to read desc
-                    state_reg <= STATE_IDLE;
-                end else begin
-                    dma_wr_desc_req.req_valid <= 1'b1;
-                    state_reg <= STATE_WRITE_DATA;
-                end
-            end
+    // store descriptors, which arrive in request order
+    if (s_axis_desc.tvalid && s_axis_desc.tready) begin
+        slot_addr_reg[slot_desc_idx] <= s_axis_desc.tdata[127:64];
+        slot_buf_len_reg[slot_desc_idx] <= s_axis_desc.tdata[47:32];
+        slot_cqn_reg[slot_desc_idx] <= s_axis_desc.tdest; // CQN
+        slot_drop_reg[slot_desc_idx] <= s_axis_desc.tuser[0]; // failed to read desc
+
+        slot_desc_ptr_reg <= slot_desc_ptr_reg + 1;
+    end
+
+    // write packet data to host
+    if (slot_write_ptr_reg != slot_desc_ptr_reg && (!dma_wr_desc_req.req_valid || dma_wr_desc_req.req_ready)) begin
+        dma_wr_desc_req.req_src_addr <= RAM_ADDR_W'({slot_write_idx, {CL_SLOT_SIZE{1'b0}}});
+        dma_wr_desc_req.req_dst_addr <= slot_addr_reg[slot_write_idx];
+        if (slot_len_reg[slot_write_idx] > slot_buf_len_reg[slot_write_idx]) begin
+            dma_wr_desc_req.req_len <= 20'(slot_buf_len_reg[slot_write_idx]);
+        end else begin
+            dma_wr_desc_req.req_len <= 20'(slot_len_reg[slot_write_idx]);
         end
-        STATE_WRITE_DATA: begin
-            if (dma_wr_desc_sts.sts_valid) begin
-                m_axis_cpl.tvalid <= 1'b1;
-                state_reg <= STATE_IDLE;
-            end
+        dma_wr_desc_req.req_tag <= slot_write_idx;
+        dma_wr_desc_req.req_valid <= !slot_drop_reg[slot_write_idx];
+
+        slot_write_ptr_reg <= slot_write_ptr_reg + 1;
+    end
+
+    if (dma_wr_desc_sts.sts_valid) begin
+        slot_done_reg[dma_wr_desc_sts.sts_tag[SLOT_AW-1:0]] <= 1'b1;
+    end
+
+    // return completions in order
+    if (slot_finish_ptr_reg != slot_write_ptr_reg) begin
+        if (slot_drop_reg[slot_finish_idx]) begin
+            // no descriptor, drop frame
+            slot_finish_ptr_reg <= slot_finish_ptr_reg + 1;
+        end else if (slot_done_reg[slot_finish_idx] && (!m_axis_cpl.tvalid || m_axis_cpl.tready)) begin
+            m_axis_cpl.tdata <= '0;
+            m_axis_cpl.tdata[47:32]   <= slot_len_reg[slot_finish_idx];
+            m_axis_cpl.tdata[127:112] <= slot_ts_reg[slot_finish_idx][63:48]; // sec
+            m_axis_cpl.tdata[95:64]   <= slot_ts_reg[slot_finish_idx][47:16]; // ns
+            m_axis_cpl.tdata[111:96]  <= slot_ts_reg[slot_finish_idx][15:0];  // fns
+            m_axis_cpl.tdest <= slot_cqn_reg[slot_finish_idx]; // CQN
+            m_axis_cpl.tvalid <= 1'b1;
+
+            slot_finish_ptr_reg <= slot_finish_ptr_reg + 1;
         end
-        default: begin
-            state_reg <= STATE_IDLE;
-        end
-    endcase
+    end
 
     if (rst) begin
-        state_reg <= STATE_IDLE;
+        slot_start_ptr_reg <= '0;
+        slot_frame_ptr_reg <= '0;
+        slot_req_ptr_reg <= '0;
+        slot_desc_ptr_reg <= '0;
+        slot_write_ptr_reg <= '0;
+        slot_finish_ptr_reg <= '0;
+        slot_ts_idx_reg <= '0;
+        slot_done_reg <= '0;
+        slot_drop_reg <= '0;
 
         m_axis_desc_req_tvalid_reg <= 1'b0;
         s_axis_desc.tready <= 1'b0;
@@ -283,7 +353,7 @@ telconic_dma_ram_if #(
 ) dma_ram_wr();
 
 telconic_dma_psdpram #(
-    .SIZE(4096),
+    .SIZE(SLOT_CNT*SLOT_SIZE),
     .PIPELINE(2)
 )
 ram_inst (

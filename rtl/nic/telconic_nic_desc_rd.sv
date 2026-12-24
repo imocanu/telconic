@@ -18,7 +18,9 @@ Authors:
  */
 module telconic_nic_desc_rd #(
     parameter WQN_W = 5,
-    parameter CQN_W = 5
+    parameter CQN_W = 5,
+    // Descriptor reads in flight (power of 2)
+    parameter SLOT_CNT = 16
 )
 (
     input  wire logic         clk,
@@ -51,11 +53,16 @@ localparam DMA_TAG_W = dma_rd_desc_req.TAG_W;
 
 localparam RAM_ADDR_W = 16;
 
-localparam SLOT_CNT = 2;
 localparam SLOT_AW = $clog2(SLOT_CNT);
 
-localparam SLOT_SZ = dma_ram_wr.SEG_DATA_W * dma_ram_wr.SEG_DATA_W / 8;
-localparam CL_SLOT_SZ = $clog2(SLOT_SZ);
+// one RAM row per slot
+localparam SLOT_SZ = dma_ram_wr.SEGS * dma_ram_wr.SEG_DATA_W / 8;
+
+if (SLOT_CNT < 2 || 2**SLOT_AW != SLOT_CNT)
+    $fatal(0, "Error: SLOT_CNT must be a power of 2 (instance %m)");
+
+if (DMA_TAG_W < SLOT_AW)
+    $fatal(0, "Error: DMA tag width not sufficient for descriptor slots (instance %m)");
 
 localparam ID_W = s_axis_desc_req.ID_W;
 localparam TAG_W = SLOT_AW;
@@ -65,7 +72,7 @@ logic [SLOT_AW+1-1:0] slot_rd_ptr_reg = '0;
 logic [SLOT_AW+1-1:0] slot_finish_ptr_reg = '0;
 logic slot_valid_reg[2**SLOT_AW] = '{default: '0};
 logic slot_error_reg[2**SLOT_AW] = '{default: '0};
-logic [TAG_W-1:0] slot_id_reg[2**SLOT_AW] = '{default: '0};
+logic [ID_W-1:0] slot_id_reg[2**SLOT_AW] = '{default: '0};
 logic [CQN_W-1:0] slot_cqn_reg[2**SLOT_AW] = '{default: '0};
 
 typedef enum logic [2:0] {
@@ -181,7 +188,6 @@ always_ff @(posedge clk) begin
     dma_rd_desc_req.req_imm <= '0;
     dma_rd_desc_req.req_imm_en <= '0;
     dma_rd_desc_req.req_len <= 16;
-    dma_rd_desc_req.req_tag <= '0;
     dma_rd_desc_req.req_id <= '0;
     dma_rd_desc_req.req_dest <= '0;
     dma_rd_desc_req.req_user <= '0;
@@ -195,8 +201,6 @@ always_ff @(posedge clk) begin
     dma_desc.req_imm <= '0;
     dma_desc.req_imm_en <= '0;
     dma_desc.req_len <= 16;
-    dma_desc.req_tag <= '0;
-    dma_desc.req_user <= '0;
     dma_desc.req_valid <= dma_desc.req_valid && !dma_desc.req_ready;
 
     wq_req_valid_reg <= wq_req_valid_reg && !wq_req_ready;
@@ -222,7 +226,7 @@ always_ff @(posedge clk) begin
     end
 
     // start host DMA read
-    wq_rsp_ready_reg <= 1'b1;
+    wq_rsp_ready_reg <= !dma_rd_desc_req.req_valid || dma_rd_desc_req.req_ready;
 
     if (wq_rsp_valid && wq_rsp_ready_reg) begin
         wq_rsp_ready_reg <= 1'b0;
@@ -246,7 +250,8 @@ always_ff @(posedge clk) begin
     end
 
     // start internal DMA
-    if ((slot_valid_reg[slot_rd_ptr_reg[SLOT_AW-1:0]] || slot_error_reg[slot_rd_ptr_reg[SLOT_AW-1:0]]) && slot_rd_ptr_reg != slot_start_ptr_reg) begin
+    if ((slot_valid_reg[slot_rd_ptr_reg[SLOT_AW-1:0]] || slot_error_reg[slot_rd_ptr_reg[SLOT_AW-1:0]]) && slot_rd_ptr_reg != slot_start_ptr_reg
+            && (!dma_desc.req_valid || dma_desc.req_ready)) begin
         dma_desc.req_src_addr <= RAM_ADDR_W'(slot_rd_ptr_reg[SLOT_AW-1:0]*SLOT_SZ);
         dma_desc.req_dest <= slot_cqn_reg[slot_rd_ptr_reg[SLOT_AW-1:0]];
         dma_desc.req_id <= slot_id_reg[slot_rd_ptr_reg[SLOT_AW-1:0]];
@@ -259,7 +264,7 @@ always_ff @(posedge clk) begin
 
     // handle internal DMA status
     if (dma_desc.sts_valid) begin
-        slot_finish_ptr_reg <= dma_desc.sts_tag;
+        slot_finish_ptr_reg <= dma_desc.sts_tag + 1;
     end
 
     if (rst) begin
@@ -283,7 +288,7 @@ telconic_dma_ram_if #(
 ) dma_ram_rd();
 
 telconic_dma_psdpram #(
-    .SIZE(1024),
+    .SIZE(SLOT_CNT*SLOT_SZ),
     .PIPELINE(2)
 )
 ram_inst (
