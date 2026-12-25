@@ -14,7 +14,13 @@
  * With enforce = 0 requests pass unchanged (address = DMA address), which is
  * the behavior before memory regions existed.
  *
- * One register stage; the lowest-numbered matching region wins.
+ * The lowest-numbered matching region wins. A request takes three cycles:
+ * register it, check the range against every region, select the region. One
+ * request is handled at a time (at most one every three cycles; the shortest
+ * packet takes longer on the wire), and the region is always read in the cycle
+ * after its range check. Software must clear a region's valid bit before it
+ * changes the region; a request then cannot use a half-changed one.
+ * A request that already passed the check still completes afterwards.
  */
 
 `resetall
@@ -46,54 +52,83 @@ module telconic_mr_xlate #(
 
 import telconic_pkg::*;
 
-mem_req_t req_reg = '0;
-logic     valid_reg = 1'b0;
+mem_req_t        req_reg = '0;
 
-assign s_req_ready = !valid_reg || m_req_ready;
+// one-hot, zero when idle
+logic            check_reg = 1'b0;
+logic            select_reg = 1'b0;
+logic            valid_reg = 1'b0;
 
-always_ff @(posedge clk) begin
-    if (s_req_ready) begin
-        valid_reg <= s_req_valid;
-        if (s_req_valid) begin
-            req_reg <= s_req;
-        end
-    end
+logic [N_MR-1:0] match_reg = '0;
+logic            hit_reg = 1'b0;
+logic [63:0]     va_reg = '0;
+logic [63:0]     dma_reg = '0;
 
-    if (rst) begin
-        valid_reg <= 1'b0;
+assign s_req_ready = !check_reg && !select_reg && (!valid_reg || m_req_ready);
+
+// range check on the registered request
+wire [64:0] req_end = {1'b0, req_reg.addr} + {33'd0, req_reg.len};
+
+logic [N_MR-1:0] match;
+
+always_comb begin
+    for (int n = 0; n < N_MR; n++) begin
+        match[n] = mr[n].valid && (IS_WRITE ? mr[n].wr : mr[n].rd)
+                && req_reg.addr >= mr[n].va
+                && req_end <= {1'b0, mr[n].va} + {1'b0, mr[n].len};
     end
 end
 
-// lookup on the registered request
-wire [64:0] req_end = {1'b0, req_reg.addr} + {33'd0, req_reg.len};
-
-logic        hit;
-logic [63:0] xlate_addr;
+// select the region
+logic [63:0] sel_va;
+logic [63:0] sel_dma;
 
 always_comb begin
-    hit = 1'b0;
-    xlate_addr = '0;
+    sel_va = '0;
+    sel_dma = '0;
     for (int n = N_MR-1; n >= 0; n--) begin
-        if (mr[n].valid && (IS_WRITE ? mr[n].wr : mr[n].rd)
-                && req_reg.addr >= mr[n].va
-                && req_end <= {1'b0, mr[n].va} + {1'b0, mr[n].len}) begin
-            hit = 1'b1;
-            xlate_addr = mr[n].dma + (req_reg.addr - mr[n].va);
+        if (match_reg[n]) begin
+            sel_va = mr[n].va;
+            sel_dma = mr[n].dma;
         end
+    end
+end
+
+always_ff @(posedge clk) begin
+    check_reg <= s_req_valid && s_req_ready;
+    select_reg <= check_reg;
+    valid_reg <= select_reg || (valid_reg && !m_req_ready);
+
+    if (s_req_ready) begin
+        req_reg <= s_req;
+    end
+
+    match_reg <= match;
+
+    if (select_reg) begin
+        hit_reg <= |match_reg;
+        va_reg <= sel_va;
+        dma_reg <= sel_dma;
+    end
+
+    if (rst) begin
+        check_reg <= 1'b0;
+        select_reg <= 1'b0;
+        valid_reg <= 1'b0;
     end
 end
 
 always_comb begin
     m_req = req_reg;
     if (enforce) begin
-        m_req.addr = xlate_addr;
+        m_req.addr = dma_reg + (req_reg.addr - va_reg);
     end
 end
 
-assign m_req_discard = enforce && !hit;
+assign m_req_discard = enforce && !hit_reg;
 assign m_req_valid = valid_reg;
 
-assign stat_violation = valid_reg && m_req_ready && enforce && !hit;
+assign stat_violation = valid_reg && m_req_ready && enforce && !hit_reg;
 
 endmodule
 
