@@ -163,7 +163,6 @@ logic [31:0]      rd_rem_reg = '0;
 logic             rd_dest_reg = 1'b0;
 logic             rd_discard_reg = 1'b0;
 logic [CNT_W-1:0] rd_fence_reg = '0;
-logic             rd_job_ready_reg = 1'b0;
 logic             rd_err_reg = 1'b0;
 
 // slot ring pointers, in the order a chunk passes them
@@ -185,11 +184,13 @@ wire [31:0] rd_chunk = rd_rem_reg > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : rd_rem
 // writes received before the job that are not yet in host memory (MSB set)
 wire [CNT_W-1:0] rd_fence_diff = wr_done_cnt - rd_fence_reg;
 
-assign s_rd_job_ready = rd_job_ready_reg;
+// A job is accepted in the cycle it is captured: the job source is an arbiter
+// that may select another job in any cycle, so a later ready could accept a
+// different job than the captured one.
+assign s_rd_job_ready = rd_state_reg == RD_IDLE;
 assign stat_rd_err = rd_err_reg;
 
 always_ff @(posedge clk) begin
-    rd_job_ready_reg <= 1'b0;
     rd_err_reg <= 1'b0;
 
     dma_rd_desc_req.req_src_sel <= '0;
@@ -216,8 +217,7 @@ always_ff @(posedge clk) begin
 
     case (rd_state_reg)
         RD_IDLE: begin
-            if (s_rd_job_valid && !rd_job_ready_reg) begin
-                rd_job_ready_reg <= 1'b1;
+            if (s_rd_job_valid) begin
                 rd_addr_reg <= s_rd_job.addr;
                 rd_rem_reg <= s_rd_job.len;
                 rd_dest_reg <= s_rd_job_dest;
@@ -289,7 +289,6 @@ always_ff @(posedge clk) begin
         rd_stream_ptr_reg <= '0;
         rd_finish_ptr_reg <= '0;
         rd_slot_valid_reg <= '0;
-        rd_job_ready_reg <= 1'b0;
         rd_err_reg <= 1'b0;
         dma_rd_desc_req.req_valid <= 1'b0;
         src_desc.req_valid <= 1'b0;

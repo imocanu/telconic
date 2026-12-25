@@ -297,6 +297,8 @@ mr_wr_inst (
 
 // ---------------------------------------------------------------------------
 // Read job arbitration: READ responses first, then SQ payload
+// The selection can change in any cycle until rd_job_ready, so the DMA client
+// must capture a job in the same cycle it accepts it.
 // ---------------------------------------------------------------------------
 
 mem_req_t rd_job;
