@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Clocks for out-of-context synthesis of telconic_vcu118_ooc.
+# Clocks for out-of-context synthesis of telconic_ooc, shared by all boards.
+# The PTP clock differs per board: boards/<board>/ptp_clock.tcl creates it and
+# must be read before this file.
 
 create_clock -name pcie_clk       -period 4.000 [get_ports pcie_clk]
-# PTP_CLK_PER_NS = 512/165 -> 322.265625 MHz
-create_clock -name ptp_clk        -period 3.103 [get_ports ptp_clk]
 create_clock -name ptp_sample_clk -period 8.000 [get_ports ptp_sample_clk]
 
 # 25G MAC, 64 bits at 390.625 MHz

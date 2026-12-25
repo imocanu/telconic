@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: CERN-OHL-S-2.0
 /*
- * telconic: flat-port wrapper around telconic_pcie_us for VCU118
+ * telconic: flat-port wrapper around telconic_pcie_us, shared by all boards
  *
  * telconic_pcie_us has SystemVerilog interface ports, which cannot be top-level
- * ports of a synthesis run. This wrapper flattens them, with the widths of a
- * PCIe Gen3 x16 hard IP (512 bits, 250 MHz) and 64-bit 25G MACs (390.625 MHz).
+ * ports of a synthesis run. This wrapper flattens them. The parameters are set
+ * per board in boards/<board>/board.tcl. The sideband widths are those of the
+ * UltraScale+ PCIe hard IP (PCIE4) for a 512-bit or a 256-bit interface.
  *
  * It is for out-of-context synthesis only (size, timing estimate). It is not a
  * board top: there is no PCIe IP, MAC/PHY, clocking or pinout here.
@@ -14,15 +15,19 @@
 `timescale 1ns / 1ps
 `default_nettype none
 
-module telconic_vcu118_ooc #(
+module telconic_ooc #(
+    parameter string FAMILY = "virtexuplus",
     parameter int PORTS = 2,
     parameter int PCIE_DATA_W = 512,
     parameter int PCIE_KEEP_W = PCIE_DATA_W/32,
-    parameter int CQ_USER_W = 183,
-    parameter int CC_USER_W = 81,
-    parameter int RQ_USER_W = 137,
-    parameter int RC_USER_W = 161,
+    parameter int CQ_USER_W = PCIE_DATA_W == 512 ? 183 : 88,
+    parameter int CC_USER_W = PCIE_DATA_W == 512 ? 81 : 33,
+    parameter int RQ_USER_W = PCIE_DATA_W == 512 ? 137 : 62,
+    parameter int RC_USER_W = PCIE_DATA_W == 512 ? 161 : 75,
     parameter int RQ_SEQ_NUM_W = 6,
+    // PTP clock period in ns = NUM/DEN
+    parameter int PTP_CLK_PER_NS_NUM = 512,
+    parameter int PTP_CLK_PER_NS_DEN = 165,
     parameter int MAC_DATA_W = 64,
     parameter int MAC_KEEP_W = MAC_DATA_W/8,
     parameter int MAC_TX_ID_W = 8,
@@ -150,6 +155,9 @@ module telconic_vcu118_ooc #(
     output wire logic [PORTS-1:0][7:0]               mac_tx_pfc_req
 );
 
+if (PCIE_DATA_W != 512 && PCIE_DATA_W != 256)
+    $fatal(0, "Error: PCIE_DATA_W must be 256 or 512 (instance %m)");
+
 // ---------------------------------------------------------------------------
 // PCIe streams
 // ---------------------------------------------------------------------------
@@ -269,8 +277,10 @@ end
 telconic_pcie_us #(
     .SIM(1'b0),
     .VENDOR("XILINX"),
-    .FAMILY("virtexuplus"),
+    .FAMILY(FAMILY),
     .PORTS(PORTS),
+    .PTP_CLK_PER_NS_NUM(PTP_CLK_PER_NS_NUM),
+    .PTP_CLK_PER_NS_DEN(PTP_CLK_PER_NS_DEN),
     .RQ_SEQ_NUM_W(RQ_SEQ_NUM_W)
 )
 telconic_inst (

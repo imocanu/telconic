@@ -32,6 +32,25 @@
   <img src="docs/block_diagram.svg" alt="Block diagram of the main telconic modules">
 </p>
 
+## 🎛️ Supported boards
+
+| Board | `--board` | FPGA | PCIe | Ethernet |
+|---|---|---|---|---|
+| AMD VCU118 (default) | `vcu118` | `xcvu9p-flga2104-2L-e` | Gen3 x16 | 2 × 25G |
+| Alibaba AS02MC04 | `as02mc04` | `xcku3p-ffvb676-1-e` | Gen3 x8 | 2 × 25G (SFP28) |
+
+Both are synthesis targets for now: no pinout, PCIe IP or MAC yet, so no bitstream.
+
+```bash
+vivado/project.sh --board as02mc04
+```
+
+This creates or updates the Vivado project in `vivado/projects/as02mc04` and opens it.
+Add `--synth` to synthesize first, `--no-gui` to skip the GUI.
+
+The RTL in `rtl/` is shared. To add a board, copy a directory in `boards/` and edit its
+`board.tcl`; the settings are described in `vivado/board.tcl`.
+
 ## ⚙️ Status
 
 > ⚠️ First RTL version: not yet linted, simulated or tested on hardware.

@@ -1,26 +1,37 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Create the telconic Vivado project (VCU118) if needed, bring its source list
+# Create the telconic Vivado project of a board if needed, bring its source list
 # up to date, and open it in the Vivado GUI. Run with --help for the options.
 
 set -eo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-xpr="$here/project/telconic.xpr"
+boards_dir="$here/../boards"
+board=vcu118
 gui=1
 synth=0
 
+# every directory in boards/ with a board.tcl
+list_boards() {
+    local f
+    for f in "$boards_dir"/*/board.tcl; do
+        basename "$(dirname "$f")"
+    done | paste -sd ' '
+}
+
 usage() {
     cat <<USAGE
-Usage: vivado/project.sh [--synth] [--no-gui]
+Usage: vivado/project.sh [--board NAME] [--synth] [--no-gui]
 
-Creates vivado/project if it does not exist, otherwise adds new RTL files to
-it, then opens the project in the Vivado GUI.
+Creates vivado/projects/<board> if it does not exist, otherwise brings it up to
+date with the RTL and board files, then opens the project in the Vivado GUI.
 
-  --synth    run synthesis first (reports go to vivado/reports)
-  --no-gui   do not open the GUI
-  -h, --help show this help
+  --board NAME  board to build for (default: vcu118)
+                available: $(list_boards)
+  --synth       run synthesis first (reports go to vivado/reports/<board>)
+  --no-gui      do not open the GUI
+  -h, --help    show this help
 
 Vivado is taken from VIVADO_SETTINGS (path of a settings64.sh), then from
 PATH, then from the newest version in the usual install directories.
@@ -31,6 +42,9 @@ die() { echo "Error: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --board)   [ $# -ge 2 ] || die "--board needs a name (available: $(list_boards))"
+                   board=$2; shift ;;
+        --board=*) board=${1#*=} ;;
         --synth)   synth=1 ;;
         --no-gui)  gui=0 ;;
         -h|--help) usage; exit 0 ;;
@@ -38,6 +52,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+[ -n "$board" ] && [ -f "$boards_dir/$board/board.tcl" ] \
+    || die "unknown board: '$board' (available: $(list_boards))"
+prj="$here/projects/$board"
+xpr="$prj/telconic_$board.xpr"
 
 # --- Vivado environment ----------------------------------------------------
 
@@ -64,20 +83,24 @@ if [ -n "$settings" ]; then
 fi
 command -v vivado >/dev/null || die "vivado is not on PATH after loading $settings"
 
-run_tcl() { vivado -mode batch -nojournal -nolog -notrace -source "$here/$1"; }
+run_tcl() { vivado -mode batch -nojournal -nolog -notrace -source "$here/$1" -tclargs "$board"; }
 
 # --- Project ---------------------------------------------------------------
+
+if [ -f "$here/project/telconic.xpr" ]; then
+    echo "Note: $here/project is from before the per-board projects and is no longer used"
+fi
 
 if [ -f "$xpr" ]; then
     echo "Project exists, checking its source files"
     run_tcl update_project.tcl
-elif [ -e "$here/project" ]; then
-    die "$here/project exists but has no telconic.xpr; check it and delete it first"
+elif [ -e "$prj" ]; then
+    die "$prj exists but has no $(basename "$xpr"); check it and delete it first"
 else
-    echo "Creating the project"
+    echo "Creating the project for $board"
     if ! run_tcl create_project.tcl; then
         # do not leave a half-made project for the next run to pick up
-        rm -rf "$here/project"
+        rm -rf "$prj"
         die "creating the project failed, see the messages above"
     fi
 fi
@@ -94,7 +117,7 @@ if [ "$gui" = 1 ]; then
     fi
     echo "Opening $xpr"
     # Vivado writes its logs and scratch files to the current directory
-    cd "$here/project"
+    cd "$prj"
     exec vivado -mode gui -nojournal -nolog "$xpr"
 fi
 
