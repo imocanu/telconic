@@ -16,6 +16,11 @@
  *
  * tkeep must be contiguous from bit 0, only the last beat of a packet may be
  * partial, and the first beat must hold the full IP header (40 bytes).
+ *
+ * Two pipeline stages: the first rewrites the QoS field, adds up the checksum
+ * and looks up the neighbor; the second folds the checksum, builds the header
+ * and shifts the data. Match and MAC are registered together, so a table update
+ * cannot give a waiting packet the MAC of another entry.
  */
 
 `resetall
@@ -50,7 +55,7 @@ if (B < IPV6_HDR_BYTES || S1 >= B)
     $fatal(0, "Error: the first beat must hold the 40-byte IPv6 header (instance %m)");
 
 // ---------------------------------------------------------------------------
-// First beat: QoS rewrite, checksum, neighbor lookup, Ethernet header
+// Stage 1: QoS rewrite, checksum sum, neighbor lookup (used on first beats)
 // ---------------------------------------------------------------------------
 
 wire [7:0] in_b0 = s_axis.tdata[0 +: 8];
@@ -73,28 +78,14 @@ always_comb begin
 end
 
 // IPv4 header checksum over bytes 0..19 with bytes 10..11 treated as zero
-logic [15:0] ip_csum;
+logic [19:0] ip_sum;
 
 always_comb begin
-    logic [19:0] sum;
-    sum = '0;
+    ip_sum = '0;
     for (int w = 0; w < 10; w++) begin
         if (w != 5) begin
-            sum = sum + {qos_data[(2*w)*8 +: 8], qos_data[(2*w+1)*8 +: 8]};
+            ip_sum = ip_sum + {qos_data[(2*w)*8 +: 8], qos_data[(2*w+1)*8 +: 8]};
         end
-    end
-    sum = {4'd0, sum[15:0]} + {16'd0, sum[19:16]};
-    sum = {4'd0, sum[15:0]} + {16'd0, sum[19:16]};
-    ip_csum = ~sum[15:0];
-end
-
-logic [DATA_W-1:0] first_data;
-
-always_comb begin
-    first_data = qos_data;
-    if (!pkt_v6) begin
-        first_data[10*8 +: 8] = ip_csum[15:8];
-        first_data[11*8 +: 8] = ip_csum[7:0];
     end
 end
 
@@ -124,8 +115,73 @@ always_comb begin
     end
 end
 
+// registered beat; s1_ready: stage 2 takes it (or it is empty)
+logic               s1_valid_reg = 1'b0;
+logic               s1_first_reg = 1'b1;
+logic [DATA_W-1:0]  s1_data_reg = '0;
+logic [B-1:0]       s1_keep_reg = '0;
+logic               s1_last_reg = 1'b0;
+logic               s1_v6_reg = 1'b0;
+logic [19:0]        s1_ip_sum_reg = '0;
+logic               s1_hit_reg = 1'b0;
+logic [47:0]        s1_dst_mac_reg = '0;
+
+// next input beat starts a packet
+logic               in_first_reg = 1'b1;
+
+wire s2_ready;
+wire s1_ready = !s1_valid_reg || s2_ready;
+
+assign s_axis.tready = s1_ready;
+
+always_ff @(posedge clk) begin
+    if (s1_ready) begin
+        s1_valid_reg <= s_axis.tvalid;
+        s1_first_reg <= in_first_reg;
+        s1_data_reg <= in_first_reg ? qos_data : s_axis.tdata;
+        s1_keep_reg <= s_axis.tkeep;
+        s1_last_reg <= s_axis.tlast;
+        s1_v6_reg <= pkt_v6;
+        s1_ip_sum_reg <= ip_sum;
+        s1_hit_reg <= hit;
+        s1_dst_mac_reg <= dst_mac;
+
+        if (s_axis.tvalid) begin
+            in_first_reg <= s_axis.tlast;
+        end
+    end
+
+    if (rst) begin
+        s1_valid_reg <= 1'b0;
+        in_first_reg <= 1'b1;
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Stage 2: checksum, Ethernet header
+// ---------------------------------------------------------------------------
+
+logic [15:0] ip_csum;
+
+always_comb begin
+    logic [19:0] sum;
+    sum = {4'd0, s1_ip_sum_reg[15:0]} + {16'd0, s1_ip_sum_reg[19:16]};
+    sum = {4'd0, sum[15:0]} + {16'd0, sum[19:16]};
+    ip_csum = ~sum[15:0];
+end
+
+logic [DATA_W-1:0] cur_data;
+
+always_comb begin
+    cur_data = s1_data_reg;
+    if (s1_first_reg && !s1_v6_reg) begin
+        cur_data[10*8 +: 8] = ip_csum[15:8];
+        cur_data[11*8 +: 8] = ip_csum[7:0];
+    end
+end
+
 // Ethernet header, byte 0 first on the wire (S1 bytes; untagged uses S0)
-wire [15:0] eth_type = pkt_v6 ? ETH_TYPE_IPV6 : ETH_TYPE_IPV4;
+wire [15:0] eth_type = s1_v6_reg ? ETH_TYPE_IPV6 : ETH_TYPE_IPV4;
 wire [15:0] vlan_tci = {cfg.vlan_pcp, 1'b0, cfg.vlan_vid};
 
 logic [S1*8-1:0] hdr_untagged;
@@ -135,9 +191,9 @@ always_comb begin
     hdr_untagged = '0;
     hdr_tagged = '0;
     for (int i = 0; i < 6; i++) begin
-        hdr_untagged[i*8 +: 8]     = dst_mac[(5-i)*8 +: 8];
+        hdr_untagged[i*8 +: 8]     = s1_dst_mac_reg[(5-i)*8 +: 8];
         hdr_untagged[(6+i)*8 +: 8] = cfg.local_mac[(5-i)*8 +: 8];
-        hdr_tagged[i*8 +: 8]       = dst_mac[(5-i)*8 +: 8];
+        hdr_tagged[i*8 +: 8]       = s1_dst_mac_reg[(5-i)*8 +: 8];
         hdr_tagged[(6+i)*8 +: 8]   = cfg.local_mac[(5-i)*8 +: 8];
     end
     hdr_untagged[12*8 +: 8] = eth_type[15:8];
@@ -155,7 +211,6 @@ end
 // Shift datapath (shift S0 or S1, fixed per packet)
 // ---------------------------------------------------------------------------
 
-logic              in_frame_reg = 1'b0;
 logic              drop_reg = 1'b0;
 logic              tag_reg = 1'b0;
 logic [S1*8-1:0]   res_data_reg = '0;
@@ -175,7 +230,7 @@ assign stat_neigh_miss = stat_miss_reg;
 
 wire out_can_load = !out_valid_reg || m_axis.tready;
 
-assign s_axis.tready = (out_can_load && !flush_reg) || drop_reg;
+assign s2_ready = (out_can_load && !flush_reg) || drop_reg;
 
 assign m_axis.tdata  = out_data_reg;
 assign m_axis.tkeep  = out_keep_reg;
@@ -186,21 +241,20 @@ assign m_axis.tuser  = '0;
 assign m_axis.tlast  = out_last_reg;
 assign m_axis.tvalid = out_valid_reg;
 
-wire               tag_cur  = in_frame_reg ? tag_reg : cfg.vlan_tx_en;
-wire [DATA_W-1:0]  cur_data = in_frame_reg ? s_axis.tdata : first_data;
+wire               tag_cur = s1_first_reg ? cfg.vlan_tx_en : tag_reg;
 
 // low part of the output beat: residual of the previous beat, or the header
-wire [DATA_W-1:0] low_data = in_frame_reg ? DATA_W'(res_data_reg)
+wire [DATA_W-1:0] low_data = !s1_first_reg ? DATA_W'(res_data_reg)
                            : (tag_cur ? DATA_W'(hdr_tagged) : DATA_W'(hdr_untagged[S0*8-1:0]));
-wire [B-1:0]      low_keep = in_frame_reg ? B'(res_keep_reg)
+wire [B-1:0]      low_keep = !s1_first_reg ? B'(res_keep_reg)
                            : (tag_cur ? B'({S1{1'b1}}) : B'({S0{1'b1}}));
 
 wire [DATA_W-1:0] out_data_next = tag_cur ? (low_data | (cur_data << (S1*8))) : (low_data | (cur_data << (S0*8)));
-wire [B-1:0]      out_keep_next = tag_cur ? (low_keep | (s_axis.tkeep << S1)) : (low_keep | (s_axis.tkeep << S0));
+wire [B-1:0]      out_keep_next = tag_cur ? (low_keep | (s1_keep_reg << S1)) : (low_keep | (s1_keep_reg << S0));
 
 wire [S1*8-1:0]   res_data_next = tag_cur ? cur_data[(B-S1)*8 +: S1*8] : (S1*8)'(cur_data[(B-S0)*8 +: S0*8]);
-wire [S1-1:0]     res_keep_next = tag_cur ? s_axis.tkeep[B-S1 +: S1] : S1'(s_axis.tkeep[B-S0 +: S0]);
-wire              spill = tag_cur ? s_axis.tkeep[B-S1] : s_axis.tkeep[B-S0];
+wire [S1-1:0]     res_keep_next = tag_cur ? s1_keep_reg[B-S1 +: S1] : S1'(s1_keep_reg[B-S0 +: S0]);
+wire              spill = tag_cur ? s1_keep_reg[B-S1] : s1_keep_reg[B-S0];
 
 always_ff @(posedge clk) begin
     stat_pkt_reg <= 1'b0;
@@ -212,7 +266,7 @@ always_ff @(posedge clk) begin
 
     if (drop_reg) begin
         // discard the rest of a packet with no neighbor entry
-        if (s_axis.tvalid && s_axis.tlast) begin
+        if (s1_valid_reg && s1_last_reg) begin
             drop_reg <= 1'b0;
         end
     end else if (out_can_load) begin
@@ -222,14 +276,14 @@ always_ff @(posedge clk) begin
             out_last_reg <= 1'b1;
             out_valid_reg <= 1'b1;
             flush_reg <= 1'b0;
-        end else if (s_axis.tvalid) begin
-            if (!in_frame_reg && !hit) begin
+        end else if (s1_valid_reg) begin
+            if (s1_first_reg && !s1_hit_reg) begin
                 stat_miss_reg <= 1'b1;
-                if (!s_axis.tlast) begin
+                if (!s1_last_reg) begin
                     drop_reg <= 1'b1;
                 end
             end else begin
-                if (!in_frame_reg) begin
+                if (s1_first_reg) begin
                     stat_pkt_reg <= 1'b1;
                     tag_reg <= cfg.vlan_tx_en;
                 end
@@ -242,9 +296,7 @@ always_ff @(posedge clk) begin
                 res_data_reg <= res_data_next;
                 res_keep_reg <= res_keep_next;
 
-                in_frame_reg <= !s_axis.tlast;
-
-                if (s_axis.tlast) begin
+                if (s1_last_reg) begin
                     if (spill) begin
                         flush_reg <= 1'b1;
                     end else begin
@@ -256,7 +308,6 @@ always_ff @(posedge clk) begin
     end
 
     if (rst) begin
-        in_frame_reg <= 1'b0;
         drop_reg <= 1'b0;
         flush_reg <= 1'b0;
         out_valid_reg <= 1'b0;
