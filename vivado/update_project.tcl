@@ -1,43 +1,49 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Bring the source list of an existing project up to date with the .f lists:
-# add new files, drop files that no longer exist. Nothing else is changed.
+# Bring an existing project up to date with the .f lists and board.tcl: add new
+# files, drop files that no longer exist, set the top module, parameters and
+# synthesis options. Files you added to the project yourself are kept.
 #
-#   vivado -mode batch -source vivado/update_project.tcl
+#   vivado -mode batch -source vivado/update_project.tcl -tclargs <board>
 
-set here [file dirname [file normalize [info script]]]
-set rtl  [file normalize $here/../rtl]
+source [file dirname [file normalize [info script]]]/board.tcl
 
-source $here/filelist.tcl
+open_project $xpr
 
-open_project $here/project/telconic.xpr
-
-set have {}
-set gone {}
-foreach f [get_files -quiet -of_objects [get_filesets sources_1]] {
-    set p [file normalize $f]
-    if {[file exists $p]} {
-        lappend have $p
-    } elseif {[string first $rtl/ $p] == 0} {
-        lappend gone $f
+set added   0
+set removed 0
+foreach {fileset wanted} [list sources_1 $all_sources constrs_1 $constraints] {
+    set have {}
+    set gone {}
+    foreach f [get_files -quiet -of_objects [get_filesets $fileset]] {
+        set p [file normalize $f]
+        if {[file exists $p]} {
+            lappend have $p
+        } elseif {[string first $root/ $p] == 0} {
+            lappend gone $f
+        }
     }
+
+    set new {}
+    foreach p $wanted {
+        if {$p ni $have} {
+            lappend new $p
+        }
+    }
+
+    foreach f $gone { puts "Removing $f" }
+    foreach f $new  { puts "Adding $f" }
+
+    if {[llength $gone]} { remove_files -fileset $fileset $gone }
+    if {[llength $new]}  { add_files -fileset $fileset -norecurse $new }
+    incr added   [llength $new]
+    incr removed [llength $gone]
 }
 
-set new {}
-foreach p [lsort -unique [read_f $rtl/telconic_pcie_us.f]] {
-    if {$p ni $have} {
-        lappend new $p
-    }
-}
-
-foreach f $gone { puts "Removing $f" }
-foreach f $new  { puts "Adding $f" }
-
-if {[llength $gone]} { remove_files $gone }
-if {[llength $new]}  { add_files -norecurse $new }
-if {[llength $gone] || [llength $new]} {
+apply_board_settings
+if {$added || $removed} {
     update_compile_order -fileset sources_1
 }
 
-puts "Project sources up to date: [llength $new] added, [llength $gone] removed"
+puts "Project sources up to date: $added added, $removed removed"
 close_project

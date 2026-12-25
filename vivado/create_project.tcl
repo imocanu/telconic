@@ -1,36 +1,29 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Create the telconic Vivado project for VCU118 (in vivado/project).
+# Create the telconic Vivado project of a board (in vivado/projects/<board>).
 #
-#   vivado -mode batch -source vivado/create_project.tcl
+#   vivado -mode batch -source vivado/create_project.tcl -tclargs <board>
 #
-# Stops if the project already exists; delete vivado/project to rebuild it.
-# The sources are referenced in place (rtl/), not copied.
+# Stops if the project already exists; delete its directory to rebuild it.
+# The sources are referenced in place (rtl/, boards/), not copied.
 
-set here    [file dirname [file normalize [info script]]]
-set rtl     [file normalize $here/../rtl]
-set top     telconic_vcu118_ooc
-set prj_dir $here/project
+source [file dirname [file normalize [info script]]]/board.tcl
 
 if {[file exists $prj_dir]} {
     error "$prj_dir already exists; delete it to create the project again"
 }
 
-source $here/filelist.tcl
+# create_project fails if two boards create this directory at the same time
+file mkdir $here/projects
+create_project $prj_name $prj_dir -part $part
+if {$board_part ne ""} {
+    set_property board_part $board_part [current_project]
+}
 
-create_project telconic $prj_dir -part xcvu9p-flga2104-2L-e
-set_property board_part xilinx.com:vcu118:part0:2.4 [current_project]
-
-add_files -norecurse [lsort -unique [read_f $rtl/telconic_pcie_us.f]]
-add_files -norecurse [list $here/$top.sv]
+add_files -norecurse $all_sources
 set_property include_dirs [list $rtl/engine/roce] [get_filesets sources_1]
-set_property top $top [get_filesets sources_1]
-
-add_files -fileset constrs_1 -norecurse [list $here/$top.tcl]
-
-# the wrapper has far more ports than the FPGA has pins
-set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} -value {-mode out_of_context} \
-    -objects [get_runs synth_1]
+add_files -fileset constrs_1 -norecurse $constraints
+apply_board_settings
 
 update_compile_order -fileset sources_1
-puts "Created [get_property DIRECTORY [current_project]]/telconic.xpr"
+puts "Created $xpr for $board_name"
