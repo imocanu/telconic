@@ -8,7 +8,7 @@ file keeps its original header, preceded by one line naming the source file.
 
 | Project | Upstream | License | License text |
 |---|---|---|---|
-| taxi (FPGA Ninja, LLC), incl. Corundum-micro | https://github.com/fpganinja/taxi | CERN-OHL-S-2.0 (most files), MIT (`*_if.sv`, `*_tie_*.sv`) | `licenses/CERN-OHL-S-2.0.txt`, `licenses/MIT-taxi.txt` |
+| taxi (FPGA Ninja, LLC), incl. Corundum-micro | https://github.com/fpganinja/taxi | CERN-OHL-S-2.0 (most files), MIT (`*_if.sv`, `*_tie*.sv`, `telconic_axis_null_src.sv`, the board files in `boards/as02mc04/`; each file states its license) | `licenses/CERN-OHL-S-2.0.txt`, `licenses/MIT-taxi.txt` |
 | Coyote (Systems Group, ETH Zurich) | https://github.com/fpgasystems/Coyote | MIT | `licenses/MIT-Coyote.md` |
 
 Copied from taxi at `cc70b27` and Coyote at `4f140fcf`.
@@ -37,8 +37,12 @@ full source. telconic's own files are therefore also CERN-OHL-S-2.0.
   `telconic_rocev2_ip`, or add a wrapper with that name around `rocev2_ip`.
   Only needed for `TELCONIC_ROCE_HLS` builds; the default null engine builds
   without it.
-- MAC/PHY, PCIe hard IP wrapper and board files (`fpga_core.sv`). They stay
-  in the board project that instantiates `telconic_pcie_us`.
+- Parts of the taxi Ethernet MAC that telconic does not use: 10G and 32-bit
+  versions, separate MAC and PHY, USXGMII, statistics. The copied files still
+  name these modules in branches that are never built.
+- Board control (I2C) and flash access over PCIe (pyrite) of the AS02MC04.
+- AMD IP (PCIe block, GTY transceivers). Vivado generates it from the scripts in
+  `boards/as02mc04/ip/`.
 - The Linux driver.
 
 ## Files
@@ -55,7 +59,14 @@ full source. telconic's own files are therefore also CERN-OHL-S-2.0.
 | rtl/nic/telconic_nic_desc_rd.sv | taxi/src/cndm/rtl/cndm_micro_desc_rd.sv |
 | rtl/nic/telconic_nic_cpl_wr.sv | taxi/src/cndm/rtl/cndm_micro_cpl_wr.sv |
 | rtl/telconic_pcie_us.sv | taxi/src/cndm/rtl/cndm_micro_pcie_us.sv (modified) |
-| rtl/lib/\<area\>/telconic_\<name\>.sv | taxi/src/\<area\>/rtl/taxi_\<name\>.sv (44 files: axis, axi, apb, dma, prim, sync, ptp, pcie) |
+| rtl/lib/\<area\>/telconic_\<name\>.sv | taxi/src/\<area\>/rtl/taxi_\<name\>.sv (axis, axi, apb, dma, prim, sync, ptp, pcie, lfsr) |
+| rtl/lib/eth/telconic_\<name\>.sv | taxi/src/eth/rtl/taxi_\<name\>.sv, taxi/src/eth/rtl/us/taxi_\<name\>.sv |
+| rtl/lib/hip/telconic_\<name\>.sv | taxi/src/hip/rtl/us/taxi_\<name\>.sv |
+| constraints/telconic_\<name\>.tcl (except telconic_net_shim.tcl) | taxi/src/\<area\>/syn/vivado/taxi_\<name\>.tcl |
+| boards/as02mc04/telconic_as02mc04.sv, telconic_as02mc04_core.sv | taxi/src/cndm/board/AS02MC04/fpga/rtl/fpga.sv, fpga_core.sv (modified) |
+| boards/as02mc04/constraints/\<name\>.xdc | taxi/src/cndm/board/AS02MC04/fpga/syn/\<name\>.xdc |
+| boards/as02mc04/ip/pcie4_uscale_plus_0.tcl | taxi/src/cndm/board/AS02MC04/fpga/ip/pcie4_uscale_plus_0.tcl (modified) |
+| boards/as02mc04/ip/gty_25g.tcl | taxi/src/eth/rtl/us/taxi_eth_phy_25g_us_gty_25g_156.tcl (modified) |
 | rtl/engine/roce/telconic_roce_axi_if.sv | Coyote/hw/hdl/pkg/axi_intf.sv |
 | rtl/engine/roce/telconic_roce_meta_if.sv | Coyote/hw/hdl/pkg/lynx_intf.sv |
 | rtl/engine/roce/telconic_roce_assert_macros.svh | Coyote/hw/hdl/pkg/assert_macros.svh |

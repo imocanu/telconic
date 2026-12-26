@@ -95,10 +95,13 @@ ev_fifo_inst (
     .count()
 );
 
-wire [CC_W-1:0] ev_idx = ev_fifo_m_data[0 +: CC_W];
-wire [23:0]     ev_qpn = ev_fifo_m_data[CC_W +: 24];
-wire [127:0]    ev_ip  = ev_fifo_m_data[CC_W+24 +: 128];
-wire            ev_v6  = ev_fifo_m_data[EV_W-1];
+// event being handled, taken from the FIFO in ST_IDLE
+logic [EV_W-1:0] ev_reg = '0;
+
+wire [CC_W-1:0] ev_idx = ev_reg[0 +: CC_W];
+wire [23:0]     ev_qpn = ev_reg[CC_W +: 24];
+wire [127:0]    ev_ip  = ev_reg[CC_W+24 +: 128];
+wire            ev_v6  = ev_reg[EV_W-1];
 
 // ---------------------------------------------------------------------------
 // Rate limit per QP
@@ -107,8 +110,10 @@ wire            ev_v6  = ev_fifo_m_data[EV_W-1];
 logic [15:0] last_us_reg[N_CC];
 logic        sent_once_reg[N_CC];
 
-wire [15:0] since = now_us - last_us_reg[ev_idx];
-wire allowed = !sent_once_reg[ev_idx] || since >= cfg_interval_us;
+// looked up while the event leaves the FIFO, used one cycle later
+wire [CC_W-1:0] next_idx = ev_fifo_m_data[0 +: CC_W];
+wire [15:0] since = now_us - last_us_reg[next_idx];
+logic allowed_reg = 1'b0;
 
 // ---------------------------------------------------------------------------
 // Packet build, ICRC, send
@@ -116,6 +121,7 @@ wire allowed = !sent_once_reg[ev_idx] || since >= cfg_interval_us;
 
 typedef enum logic [1:0] {
     ST_IDLE,
+    ST_CHECK,
     ST_CRC,
     ST_SEND
 } state_t;
@@ -187,75 +193,82 @@ always_ff @(posedge clk) begin
 
     case (state_reg)
         ST_IDLE: begin
+            ev_reg <= ev_fifo_m_data;
+            allowed_reg <= !sent_once_reg[next_idx] || since >= cfg_interval_us;
+
             if (ev_fifo_m_valid) begin
-                if (!allowed) begin
-                    stat_supp_reg <= 1'b1;
-                end else begin
-                    last_us_reg[ev_idx] <= now_us;
-                    sent_once_reg[ev_idx] <= 1'b1;
+                state_reg <= ST_CHECK;
+            end
+        end
+        ST_CHECK: begin
+            if (!allowed_reg) begin
+                stat_supp_reg <= 1'b1;
+                state_reg <= ST_IDLE;
+            end else begin
+                last_us_reg[ev_idx] <= now_us;
+                sent_once_reg[ev_idx] <= 1'b1;
 
-                    for (int i = 0; i < MAX_LEN; i++) pkt_reg[i] <= 8'h00;
+                for (int i = 0; i < MAX_LEN; i++) pkt_reg[i] <= 8'h00;
 
-                    v6_reg <= ev_v6;
+                v6_reg <= ev_v6;
 
-                    if (ev_v6) begin
-                        len_reg <= 7'd80;
-                        // IPv6
-                        pkt_reg[0] <= {4'h6, cfg_dscp[5:2]};
-                        pkt_reg[1] <= {cfg_dscp[1:0], 2'b00, 4'h0};
-                        pkt_reg[4] <= 8'h00;
-                        pkt_reg[5] <= 8'd40;           // payload length
-                        pkt_reg[6] <= 8'd17;           // UDP
-                        pkt_reg[7] <= 8'd64;           // hop limit
-                        for (int i = 0; i < 16; i++) begin
-                            pkt_reg[8+i]  <= local_ip6[(15-i)*8 +: 8];
-                            pkt_reg[24+i] <= ev_ip[(15-i)*8 +: 8];
-                        end
-                        // UDP at 40
-                        pkt_reg[40] <= {2'b11, ev_qpn[13:8]};
-                        pkt_reg[41] <= ev_qpn[7:0];
-                        pkt_reg[42] <= ROCE_UDP_PORT[15:8];
-                        pkt_reg[43] <= ROCE_UDP_PORT[7:0];
-                        pkt_reg[45] <= 8'd40;
-                        // BTH at 48
-                        pkt_reg[48] <= BTH_OP_CNP;
-                        pkt_reg[50] <= 8'hFF;
-                        pkt_reg[51] <= 8'hFF;
-                        pkt_reg[53] <= ev_qpn[23:16];
-                        pkt_reg[54] <= ev_qpn[15:8];
-                        pkt_reg[55] <= ev_qpn[7:0];
-                    end else begin
-                        len_reg <= 7'd60;
-                        // IPv4
-                        pkt_reg[0] <= 8'h45;
-                        pkt_reg[1] <= {cfg_dscp, 2'b00};
-                        pkt_reg[3] <= 8'd60;           // total length
-                        pkt_reg[6] <= 8'h40;           // DF
-                        pkt_reg[8] <= 8'd64;           // TTL
-                        pkt_reg[9] <= 8'd17;           // UDP
-                        for (int i = 0; i < 4; i++) begin
-                            pkt_reg[12+i] <= local_ip[(3-i)*8 +: 8];
-                            pkt_reg[16+i] <= ev_ip[(3-i)*8 +: 8];
-                        end
-                        // UDP at 20
-                        pkt_reg[20] <= {2'b11, ev_qpn[13:8]};
-                        pkt_reg[21] <= ev_qpn[7:0];
-                        pkt_reg[22] <= ROCE_UDP_PORT[15:8];
-                        pkt_reg[23] <= ROCE_UDP_PORT[7:0];
-                        pkt_reg[25] <= 8'd40;
-                        // BTH at 28
-                        pkt_reg[28] <= BTH_OP_CNP;
-                        pkt_reg[30] <= 8'hFF;
-                        pkt_reg[31] <= 8'hFF;
-                        pkt_reg[33] <= ev_qpn[23:16];
-                        pkt_reg[34] <= ev_qpn[15:8];
-                        pkt_reg[35] <= ev_qpn[7:0];
+                if (ev_v6) begin
+                    len_reg <= 7'd80;
+                    // IPv6
+                    pkt_reg[0] <= {4'h6, cfg_dscp[5:2]};
+                    pkt_reg[1] <= {cfg_dscp[1:0], 2'b00, 4'h0};
+                    pkt_reg[4] <= 8'h00;
+                    pkt_reg[5] <= 8'd40;           // payload length
+                    pkt_reg[6] <= 8'd17;           // UDP
+                    pkt_reg[7] <= 8'd64;           // hop limit
+                    for (int i = 0; i < 16; i++) begin
+                        pkt_reg[8+i]  <= local_ip6[(15-i)*8 +: 8];
+                        pkt_reg[24+i] <= ev_ip[(15-i)*8 +: 8];
                     end
-
-                    crc_idx_reg <= '0;
-                    crc_reg <= 32'hFFFFFFFF;
-                    state_reg <= ST_CRC;
+                    // UDP at 40
+                    pkt_reg[40] <= {2'b11, ev_qpn[13:8]};
+                    pkt_reg[41] <= ev_qpn[7:0];
+                    pkt_reg[42] <= ROCE_UDP_PORT[15:8];
+                    pkt_reg[43] <= ROCE_UDP_PORT[7:0];
+                    pkt_reg[45] <= 8'd40;
+                    // BTH at 48
+                    pkt_reg[48] <= BTH_OP_CNP;
+                    pkt_reg[50] <= 8'hFF;
+                    pkt_reg[51] <= 8'hFF;
+                    pkt_reg[53] <= ev_qpn[23:16];
+                    pkt_reg[54] <= ev_qpn[15:8];
+                    pkt_reg[55] <= ev_qpn[7:0];
+                end else begin
+                    len_reg <= 7'd60;
+                    // IPv4
+                    pkt_reg[0] <= 8'h45;
+                    pkt_reg[1] <= {cfg_dscp, 2'b00};
+                    pkt_reg[3] <= 8'd60;           // total length
+                    pkt_reg[6] <= 8'h40;           // DF
+                    pkt_reg[8] <= 8'd64;           // TTL
+                    pkt_reg[9] <= 8'd17;           // UDP
+                    for (int i = 0; i < 4; i++) begin
+                        pkt_reg[12+i] <= local_ip[(3-i)*8 +: 8];
+                        pkt_reg[16+i] <= ev_ip[(3-i)*8 +: 8];
+                    end
+                    // UDP at 20
+                    pkt_reg[20] <= {2'b11, ev_qpn[13:8]};
+                    pkt_reg[21] <= ev_qpn[7:0];
+                    pkt_reg[22] <= ROCE_UDP_PORT[15:8];
+                    pkt_reg[23] <= ROCE_UDP_PORT[7:0];
+                    pkt_reg[25] <= 8'd40;
+                    // BTH at 28
+                    pkt_reg[28] <= BTH_OP_CNP;
+                    pkt_reg[30] <= 8'hFF;
+                    pkt_reg[31] <= 8'hFF;
+                    pkt_reg[33] <= ev_qpn[23:16];
+                    pkt_reg[34] <= ev_qpn[15:8];
+                    pkt_reg[35] <= ev_qpn[7:0];
                 end
+
+                crc_idx_reg <= '0;
+                crc_reg <= 32'hFFFFFFFF;
+                state_reg <= ST_CRC;
             end
         end
         ST_CRC: begin

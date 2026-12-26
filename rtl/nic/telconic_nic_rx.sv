@@ -211,9 +211,11 @@ if (PTP_TS_EN) begin
 
         telconic_ptp_td_rel2tod #(
             .TS_FNS_W(16),
-            .TS_REL_NS_W(ptp_ts_rel.DATA_W-16),
+            // widths of ptp_ts_rel as numbers: xelab 2026.1 crashes on
+            // ptp_ts_rel.DATA_W here
+            .TS_REL_NS_W(48-16),
             .TS_TOD_S_W(48),
-            .TS_REL_W(ptp_ts_rel.DATA_W),
+            .TS_REL_W(48),
             .TS_TOD_W(96),
             .TD_SDI_PIPELINE(2)
         )

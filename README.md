@@ -34,26 +34,33 @@
 
 ## 🎛️ Supported boards
 
-| Board | `--board` | FPGA | PCIe | Ethernet |
-|---|---|---|---|---|
-| AMD VCU118 (default) | `vcu118` | `xcvu9p-flga2104-2L-e` | Gen3 x16 | 2 × 25G |
-| Alibaba AS02MC04 | `as02mc04` | `xcku3p-ffvb676-1-e` | Gen3 x8 | 2 × 25G (SFP28) |
+| Board | `--board` | FPGA | PCIe | Ethernet | Bitstream |
+|---|---|---|---|---|---|
+| AMD VCU118 (default) | `vcu118` | `xcvu9p-flga2104-2L-e` | Gen3 x16 | 2 × 25G | no, synthesis only |
+| Alibaba AS02MC04 | `as02mc04` | `xcku3p-ffvb676-1-e` | Gen3 x8 | 2 × 25G (SFP28) | yes, not yet tested on the card |
 
-Both are synthesis targets for now: no pinout, PCIe IP or MAC yet, so no bitstream.
+The VCU118 has no pinout, PCIe IP or MAC yet.
 
 ```bash
 vivado/project.sh --board as02mc04
 ```
 
 This creates or updates the Vivado project in `vivado/projects/as02mc04` and opens it.
-Add `--synth` to synthesize first, `--no-gui` to skip the GUI.
+Add `--synth` to synthesize first, `--bitstream` to also place, route and write the
+bitstream, `--no-gui` to skip the GUI. The bitstream ends up in
+`vivado/projects/<board>/telconic_<board>.runs/impl_1` (`.bit` for JTAG, `.bin` for the
+configuration flash), the reports in `vivado/reports/<board>`.
+
+On the AS02MC04, the I2C buses (SFP modules, EEPROM) and flash access from the host are
+not connected yet, the links run at 25G without FEC, and the MACs send PFC pause frames
+but do not react to received ones.
 
 The RTL in `rtl/` is shared. To add a board, copy a directory in `boards/` and edit its
 `board.tcl`; the settings are described in `vivado/board.tcl`.
 
 ## ⚙️ Status
 
-> ⚠️ First RTL version: not yet linted, simulated or tested on hardware.
+> ⚠️ Early RTL: checked in simulation, not yet tested on hardware. There is no Linux driver yet.
 
 ## 📄 License
 

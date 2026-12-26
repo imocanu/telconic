@@ -8,15 +8,13 @@ set part        xcku3p-ffvb676-1-e
 # Vivado has no board files for this card
 set board_part  ""
 
-set top         telconic_ooc
-set sources     [list $common/telconic_ooc.sv]
-set constraints [list $board_dir/ptp_clock.tcl $common/ooc_clocks.tcl]
-set synth_args  {-mode out_of_context}
-
-set generics {
-    FAMILY="kintexuplus"
-    PORTS=2
-    PCIE_DATA_W=256
-    PTP_CLK_PER_NS_NUM=32
-    PTP_CLK_PER_NS_DEN=5
-}
+set top         telconic_as02mc04
+set bitstream   1
+set sources     [concat \
+    [list $board_dir/telconic_as02mc04.sv $board_dir/telconic_as02mc04_core.sv] \
+    [read_f $rtl/lib/eth/eth_mac_25g_us.f]]
+set ip_scripts  [list $board_dir/ip/pcie4_uscale_plus_0.tcl $board_dir/ip/gty_25g.tcl]
+set constraints [concat \
+    [list $board_dir/constraints/fpga.xdc $board_dir/constraints/gpio.xdc \
+          $board_dir/constraints/pcie.xdc $board_dir/constraints/sfp28.xdc] \
+    $cdc_constraints]
