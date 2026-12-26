@@ -11,6 +11,7 @@ boards_dir="$here/../boards"
 board=vcu118
 gui=1
 synth=0
+bitstream=0
 
 # every directory in boards/ with a board.tcl
 list_boards() {
@@ -22,7 +23,7 @@ list_boards() {
 
 usage() {
     cat <<USAGE
-Usage: vivado/project.sh [--board NAME] [--synth] [--no-gui]
+Usage: vivado/project.sh [--board NAME] [--synth | --bitstream] [--no-gui]
 
 Creates vivado/projects/<board> if it does not exist, otherwise brings it up to
 date with the RTL and board files, then opens the project in the Vivado GUI.
@@ -30,6 +31,8 @@ date with the RTL and board files, then opens the project in the Vivado GUI.
   --board NAME  board to build for (default: vcu118)
                 available: $(list_boards)
   --synth       run synthesis first (reports go to vivado/reports/<board>)
+  --bitstream   run synthesis, place and route, and write the bitstream first
+                (only for boards with a complete design)
   --no-gui      do not open the GUI
   -h, --help    show this help
 
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
                    board=$2; shift ;;
         --board=*) board=${1#*=} ;;
         --synth)   synth=1 ;;
+        --bitstream) synth=1; bitstream=1 ;;
         --no-gui)  gui=0 ;;
         -h|--help) usage; exit 0 ;;
         *)         usage >&2; die "unknown option: $1" ;;
@@ -55,6 +59,9 @@ done
 
 [ -n "$board" ] && [ -f "$boards_dir/$board/board.tcl" ] \
     || die "unknown board: '$board' (available: $(list_boards))"
+if [ "$bitstream" = 1 ] && ! grep -Eq '^set[[:space:]]+bitstream[[:space:]]+1' "$boards_dir/$board/board.tcl"; then
+    die "$board has no complete design yet, only --synth"
+fi
 prj="$here/projects/$board"
 xpr="$prj/telconic_$board.xpr"
 
@@ -108,6 +115,11 @@ fi
 if [ "$synth" = 1 ]; then
     echo "Running synthesis (several minutes)"
     run_tcl synth.tcl
+fi
+
+if [ "$bitstream" = 1 ]; then
+    echo "Running place and route (several minutes)"
+    run_tcl bitstream.tcl
 fi
 
 if [ "$gui" = 1 ]; then

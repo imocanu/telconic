@@ -5,7 +5,7 @@
 #   vivado -mode batch -source vivado/create_project.tcl -tclargs <board>
 #
 # Stops if the project already exists; delete its directory to rebuild it.
-# The sources are referenced in place (rtl/, boards/), not copied.
+# The sources are referenced in place (rtl/, boards/, constraints/), not copied.
 
 source [file dirname [file normalize [info script]]]/board.tcl
 
@@ -24,6 +24,7 @@ add_files -norecurse $all_sources
 set_property include_dirs [list $rtl/engine/roce] [get_filesets sources_1]
 add_files -fileset constrs_1 -norecurse $constraints
 apply_board_settings
+apply_board_ip
 
 update_compile_order -fileset sources_1
 puts "Created $xpr for $board_name"

@@ -8,6 +8,15 @@ source [file dirname [file normalize [info script]]]/board.tcl
 
 open_project $xpr
 
+# identify the build in the registers of a complete design
+if {$bitstream} {
+    set ids [list BUILD_DATE=[clock seconds]]
+    if {![catch {exec git -C $root rev-parse --short=8 HEAD} hash]} {
+        lappend ids GIT_HASH=32'h[string range $hash 0 7]
+    }
+    set_property generic [join [concat $generics $ids] " "] [get_filesets sources_1]
+}
+
 reset_run synth_1
 launch_runs synth_1 -jobs 8
 wait_on_run synth_1

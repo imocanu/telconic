@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Select the board and load its settings. Sourced by create_project.tcl,
-# update_project.tcl and synth.tcl; the board is their first -tclargs argument
-# (default: vcu118).
+# Select the board and load its settings. Sourced by the other scripts here;
+# the board is their first -tclargs argument (default: vcu118).
 #
 # boards/<board>/board.tcl sets:
 #   board_name   name for messages
@@ -13,7 +12,11 @@
 #   constraints  constraint files, in the order they are read
 #   synth_args   extra synth_design options
 #   generics     parameters of the top module, NAME=VALUE
-# It can use $board_dir (its own directory), $common (boards/common) and $rtl.
+#   ip_scripts   scripts that create the Vivado IP of the board
+#   bitstream    1 for a complete design; 0 for one that is only synthesized
+# synth_args, generics, ip_scripts and bitstream can be left out.
+# It can use $board_dir (its own directory), $common (boards/common), $rtl,
+# $cdc_constraints (clock crossing constraints of all modules) and read_f.
 
 set here   [file dirname [file normalize [info script]]]
 set root   [file dirname $here]
@@ -25,14 +28,19 @@ set board_dir $root/boards/$board
 if {![file exists $board_dir/board.tcl]} {
     error "unknown board: $board (no $board_dir/board.tcl)"
 }
+source $here/filelist.tcl
+
+set cdc_constraints [lsort [glob $root/constraints/*.tcl]]
+set synth_args {}
+set generics   {}
+set ip_scripts {}
+set bitstream  0
 source $board_dir/board.tcl
 
 set prj_name telconic_$board
 set prj_dir  $here/projects/$board
 set xpr      $prj_dir/$prj_name.xpr
 set rpt_dir  $here/reports/$board
-
-source $here/filelist.tcl
 
 # all design sources of this board
 set all_sources [lsort -unique [concat [read_f $rtl/telconic_pcie_us.f] $sources]]
@@ -41,10 +49,80 @@ set all_sources [lsort -unique [concat [read_f $rtl/telconic_pcie_us.f] $sources
 proc apply_board_settings {} {
     global top generics synth_args constraints
     set_property top $top [get_filesets sources_1]
-    # one line, single spaces: the property is a plain string
-    set_property generic [join $generics " "] [get_filesets sources_1]
+    # Build date and hash are added by synth.tcl. Leave them in place when
+    # nothing else changed, or a finished synthesis would become out of date.
+    set old [lsearch -all -inline -not -regexp \
+        [get_property generic [get_filesets sources_1]] {^(BUILD_DATE|GIT_HASH)=}]
+    if {[join $old " "] ne [join $generics " "]} {
+        # one line, single spaces: the property is a plain string
+        set_property generic [join $generics " "] [get_filesets sources_1]
+    }
     set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} -value $synth_args \
         -objects [get_runs synth_1]
     # constraints use clocks created by earlier files
     reorder_files -fileset constrs_1 -front $constraints
+}
+
+# Create the IP of the board. ip_scripts.txt in the project keeps the names of
+# the IP and the scripts they came from: if a script changed, the IP is made
+# again. IP that you added to the project yourself is kept.
+proc apply_board_ip {} {
+    global ip_scripts prj_dir
+    set stamp $prj_dir/ip_scripts.txt
+
+    set text ""
+    foreach f $ip_scripts {
+        set fh [open $f]
+        append text [read $fh]
+        close $fh
+    }
+
+    set old_names {}
+    set old_text  ""
+    if {[file exists $stamp]} {
+        set fh [open $stamp]
+        gets $fh old_names
+        set old_text [read $fh]
+        close $fh
+    }
+    if {$text eq $old_text} return
+
+    remove_ip $old_names
+    file delete $stamp
+
+    set before [get_ips -quiet]
+    set failed 0
+    foreach f $ip_scripts {
+        puts "Creating IP with $f"
+        if {[catch {uplevel #0 [list source $f]} msg]} {
+            set failed 1
+            break
+        }
+    }
+    set names {}
+    foreach ip [get_ips -quiet] {
+        if {$ip ni $before} { lappend names [get_property NAME $ip] }
+    }
+    if {$failed} {
+        # the next run starts from the beginning
+        remove_ip $names
+        error "creating the IP failed: $msg"
+    }
+
+    set fh [open $stamp w]
+    puts $fh $names
+    puts -nonewline $fh $text
+    close $fh
+}
+
+proc remove_ip {names} {
+    foreach name $names {
+        set ip [get_ips -quiet $name]
+        if {[llength $ip]} {
+            puts "Removing IP $name"
+            set xci [get_property IP_FILE $ip]
+            remove_files [get_files $xci]
+            file delete -force [file dirname $xci]
+        }
+    }
 }
