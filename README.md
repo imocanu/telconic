@@ -58,11 +58,31 @@ but do not react to received ones.
 The RTL in `rtl/` is shared. To add a board, copy a directory in `boards/` and edit its
 `board.tcl`; the settings are described in `vivado/board.tcl`.
 
+## 🐧 Linux driver
+
+`driver/telconic` is a network driver for the Ethernet NIC. It needs Linux 6.12 or newer
+and the kernel headers.
+
+```bash
+make -C driver/telconic
+sudo modprobe ptp
+sudo insmod driver/telconic/telconic.ko
+```
+
+Each port becomes a network interface with checksum offload, PTP hardware timestamps and
+a PTP clock, and drop counters (`ethtool -S`). Limits:
+
+- The largest MTU is 4078 bytes, and each port has one queue in each direction.
+- The link always shows as up, because the hardware does not report the link state.
+- MAC addresses are random unless you set them.
+- RDMA is not supported yet.
+
 ## ⚙️ Status
 
-> ⚠️ Early RTL: checked in simulation, not yet tested on hardware. There is no Linux driver yet.
+> ⚠️ Early RTL: checked in simulation, not yet tested on hardware. The driver was tested in a virtual machine against the simulated RTL.
 
 ## 📄 License
 
 CERN-OHL-S-2.0. Includes renamed code from [taxi / Corundum](https://github.com/fpganinja/taxi)
-and [Coyote](https://github.com/fpgasystems/Coyote). See `THIRD_PARTY.md`.
+and [Coyote](https://github.com/fpgasystems/Coyote). The Linux driver is under the
+GPL. See `THIRD_PARTY.md`.
