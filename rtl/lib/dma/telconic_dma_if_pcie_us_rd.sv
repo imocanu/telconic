@@ -151,6 +151,10 @@ localparam OP_TBL_RD_COUNT_W = PCIE_TAG_W+1;
 localparam CL_CPLH_FC_LIMIT = $clog2(CPLH_FC_LIMIT);
 localparam CL_CPLD_FC_LIMIT = $clog2(CPLD_FC_LIMIT);
 
+// completion credits of the largest read request (4096 bytes, 64-byte RCB)
+localparam REQ_CPLH_FC_MAX = 64;
+localparam REQ_CPLD_FC_MAX = 256;
+
 localparam STATUS_FIFO_AW = 5;
 localparam OUTPUT_FIFO_AW = 5;
 
@@ -213,6 +217,13 @@ if (PCIE_TAG_CNT < 1 || PCIE_TAG_CNT > 256)
 
 if (rd_desc_req.SRC_ADDR_W < PCIE_ADDR_W || rd_desc_req.DST_ADDR_W < RAM_ADDR_W)
     $fatal(0, "Error: Descriptor address width is not sufficient (instance %m)");
+
+// one request is always let through when idle, and a second one can be reserved for
+if (CPLH_FC_LIMIT != 0 && CPLH_FC_LIMIT < 2*REQ_CPLH_FC_MAX)
+    $fatal(0, "Error: completion header credit limit must be 0 or hold two maximum-size requests (instance %m)");
+
+if (CPLD_FC_LIMIT != 0 && CPLD_FC_LIMIT < 2*REQ_CPLD_FC_MAX)
+    $fatal(0, "Error: completion data credit limit must be 0 or hold two maximum-size requests (instance %m)");
 
 typedef enum logic [3:0] {
     REQ_MEM_READ = 4'b0000,
@@ -387,11 +398,17 @@ logic [CL_CPLH_FC_LIMIT+1-1:0] active_cplh_fc_count_reg = '0, active_cplh_fc_cou
 logic active_cplh_fc_av_reg = 1'b1, active_cplh_fc_av_next;
 logic [6:0] inc_active_cplh_fc_count;
 logic [6:0] dec_active_cplh_fc_count;
+logic [6:0] max_req_cplh_fc_count;
+logic [CL_CPLH_FC_LIMIT+1-1:0] cplh_fc_thresh_1_reg = '0;
+logic [CL_CPLH_FC_LIMIT+1-1:0] cplh_fc_thresh_2_reg = '0;
 
 logic [CL_CPLD_FC_LIMIT+1-1:0] active_cpld_fc_count_reg = '0, active_cpld_fc_count_next;
 logic active_cpld_fc_av_reg = 1'b1, active_cpld_fc_av_next;
 logic [8:0] inc_active_cpld_fc_count;
 logic [8:0] dec_active_cpld_fc_count;
+logic [8:0] max_req_cpld_fc_count;
+logic [CL_CPLD_FC_LIMIT+1-1:0] cpld_fc_thresh_1_reg = '0;
+logic [CL_CPLD_FC_LIMIT+1-1:0] cpld_fc_thresh_2_reg = '0;
 
 logic s_axis_rc_tready_reg = 1'b0, s_axis_rc_tready_next;
 
@@ -480,9 +497,14 @@ logic [RAM_SEL_W-1:0] pcie_tag_table_start_ram_sel_reg = '0, pcie_tag_table_star
 logic [RAM_ADDR_W-1:0] pcie_tag_table_start_ram_addr_reg = '0, pcie_tag_table_start_ram_addr_next;
 logic [OP_TAG_W-1:0] pcie_tag_table_start_op_tag_reg = '0, pcie_tag_table_start_op_tag_next;
 logic pcie_tag_table_start_zero_len_reg = 1'b0, pcie_tag_table_start_zero_len_next;
+logic [6:0] pcie_tag_table_start_cplh_fc_reg = '0, pcie_tag_table_start_cplh_fc_next;
+logic [8:0] pcie_tag_table_start_cpld_fc_reg = '0, pcie_tag_table_start_cpld_fc_next;
 logic pcie_tag_table_start_en_reg = 1'b0, pcie_tag_table_start_en_next;
 logic [PCIE_TAG_W-1:0] pcie_tag_table_finish_ptr;
 logic pcie_tag_table_finish_en;
+logic [6:0] pcie_tag_table_finish_cplh_fc_reg = '0;
+logic [8:0] pcie_tag_table_finish_cpld_fc_reg = '0;
+logic pcie_tag_table_finish_en_reg = 1'b0;
 
 (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
 logic [RAM_SEL_W-1:0] pcie_tag_table_ram_sel[2**PCIE_TAG_W] = '{default: '0};
@@ -492,6 +514,10 @@ logic [RAM_ADDR_W-1:0] pcie_tag_table_ram_addr[2**PCIE_TAG_W] = '{default: '0};
 logic [OP_TAG_W-1:0] pcie_tag_table_op_tag[2**PCIE_TAG_W] = '{default: '0};
 (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
 logic pcie_tag_table_zero_len[2**PCIE_TAG_W] = '{default: '0};
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+logic [6:0] pcie_tag_table_cplh_fc[2**PCIE_TAG_W] = '{default: '0};
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+logic [8:0] pcie_tag_table_cpld_fc[2**PCIE_TAG_W] = '{default: '0};
 (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
 logic pcie_tag_table_active_a[2**PCIE_TAG_W] = '{default: '0};
 (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
@@ -600,14 +626,15 @@ always_comb begin
             end else begin
                 req_cplh_fc_count = 7'h40 - 7'(req_pcie_addr_reg[11:6]);
             end
-            req_last_tlp = ((12'(req_pcie_addr_reg & 12'hfff) + 12'(req_op_count_reg & 12'hfff)) & 12'hfff) == 0 && req_op_count_reg >> 12 == 0;
+            // last TLP if it ends on the boundary; the count can be a full 4096 bytes here
+            req_last_tlp = 13'(req_pcie_addr_reg[11:0]) + 13'(req_op_count_reg) == 13'h1000;
             req_pcie_addr[PCIE_ADDR_W-1:12] = req_pcie_addr_reg[PCIE_ADDR_W-1:12]+1;
             req_pcie_addr[11:0] = 12'd0;
         end else begin
             // does not cross 4k boundary, send one TLP
             req_tlp_count = 13'(req_op_count_reg);
             req_dword_count = 11'((13'(req_op_count_reg) + 13'(req_pcie_addr_reg[1:0]) + 13'd3) >> 2);
-            req_cpld_fc_count = 9'((13'(req_op_count_reg) + 13'(req_pcie_addr_reg[1:0]) + 13'd15) >> 4);
+            req_cpld_fc_count = 9'((13'(req_op_count_reg) + 13'(req_pcie_addr_reg[3:0]) + 13'd15) >> 4);
             if (rcb_128b_reg) begin
                 req_cplh_fc_count = 7'((13'(req_pcie_addr_reg[6:0])+13'(req_op_count_reg)+13'd127) >> 7);
             end else begin
@@ -651,7 +678,7 @@ always_comb begin
 
     // un-optimized TLP size computations (for reference)
     // req_dword_count = (req_tlp_count + req_pcie_addr_reg[1:0] + 3) >> 2
-    // req_cpld_fc_count = (req_dword_count + 3) >> 2
+    // req_cpld_fc_count = (req_pcie_addr_reg[3:0]+req_tlp_count+15) >> 4
     // if (rcb_128b_reg) begin
     //     req_cplh_fc_count = (req_pcie_addr_reg[6:0]+req_tlp_count+127) >> 7
     // end lse begin
@@ -664,6 +691,8 @@ always_comb begin
     pcie_tag_table_start_ram_addr_next = req_ram_addr_reg + RAM_ADDR_W'(req_tlp_count);
     pcie_tag_table_start_op_tag_next = req_op_tag_reg;
     pcie_tag_table_start_zero_len_next = req_zero_len_reg;
+    pcie_tag_table_start_cplh_fc_next = req_cplh_fc_count;
+    pcie_tag_table_start_cpld_fc_next = req_cpld_fc_count;
     pcie_tag_table_start_en_next = 1'b0;
 
     req_first_be = 4'b1111 << req_pcie_addr_reg[1:0];
@@ -1541,11 +1570,40 @@ always_comb begin
 
     active_tx_count_av_next = active_tx_count_next < TX_LIMIT;
 
+    // Completion credits: take them one cycle after the request is issued, return them
+    // two cycles after its tag is finished (last completion, error, timeout or FLR)
+    inc_active_cplh_fc_count = '0;
+    inc_active_cpld_fc_count = '0;
+    dec_active_cplh_fc_count = '0;
+    dec_active_cpld_fc_count = '0;
+
+    if (pcie_tag_table_start_en_reg) begin
+        inc_active_cplh_fc_count = pcie_tag_table_start_cplh_fc_reg;
+        inc_active_cpld_fc_count = pcie_tag_table_start_cpld_fc_reg;
+    end
+
+    if (pcie_tag_table_finish_en_reg) begin
+        dec_active_cplh_fc_count = pcie_tag_table_finish_cplh_fc_reg;
+        dec_active_cpld_fc_count = pcie_tag_table_finish_cpld_fc_reg;
+    end
+
+    // Largest request at the current max read request size; one that does not start on a
+    // credit boundary touches one more block, except at 4096 bytes (4K boundary)
+    if (max_rd_req_size_dw_reg[10]) begin
+        max_req_cplh_fc_count = 7'(REQ_CPLH_FC_MAX);
+        max_req_cpld_fc_count = 9'(REQ_CPLD_FC_MAX);
+    end else begin
+        max_req_cplh_fc_count = 7'(max_rd_req_size_dw_reg[10:4]) + 7'd1;
+        max_req_cpld_fc_count = 9'(max_rd_req_size_dw_reg[10:2]) + 9'd1;
+    end
+
+    // Only allow a request if the largest one still fits. A request issued in this cycle
+    // is not in the count yet, so leave room for two in that case.
     active_cplh_fc_count_next = active_cplh_fc_count_reg + inc_active_cplh_fc_count - dec_active_cplh_fc_count;
-    active_cplh_fc_av_next = CPLH_FC_LIMIT == 0 || active_cplh_fc_count_next < CPLH_FC_LIMIT;
+    active_cplh_fc_av_next = CPLH_FC_LIMIT == 0 || active_cplh_fc_count_next <= (inc_active_tag ? cplh_fc_thresh_2_reg : cplh_fc_thresh_1_reg);
 
     active_cpld_fc_count_next = active_cpld_fc_count_reg + inc_active_cpld_fc_count - dec_active_cpld_fc_count;
-    active_cpld_fc_av_next = CPLD_FC_LIMIT == 0 || active_cpld_fc_count_next < CPLD_FC_LIMIT;
+    active_cpld_fc_av_next = CPLD_FC_LIMIT == 0 || active_cpld_fc_count_next <= (inc_active_tag ? cpld_fc_thresh_2_reg : cpld_fc_thresh_1_reg);
 end
 
 always_ff @(posedge clk) begin
@@ -1665,12 +1723,23 @@ always_ff @(posedge clk) begin
     active_cpld_fc_count_reg <= active_cpld_fc_count_next;
     active_cpld_fc_av_reg <= active_cpld_fc_av_next;
 
+    cplh_fc_thresh_1_reg <= CPLH_FC_LIMIT - max_req_cplh_fc_count;
+    cplh_fc_thresh_2_reg <= CPLH_FC_LIMIT - 2*max_req_cplh_fc_count;
+    cpld_fc_thresh_1_reg <= CPLD_FC_LIMIT - max_req_cpld_fc_count;
+    cpld_fc_thresh_2_reg <= CPLD_FC_LIMIT - 2*max_req_cpld_fc_count;
+
     pcie_tag_table_start_ptr_reg <= pcie_tag_table_start_ptr_next;
     pcie_tag_table_start_ram_sel_reg <= pcie_tag_table_start_ram_sel_next;
     pcie_tag_table_start_ram_addr_reg <= pcie_tag_table_start_ram_addr_next;
     pcie_tag_table_start_op_tag_reg <= pcie_tag_table_start_op_tag_next;
     pcie_tag_table_start_zero_len_reg <= pcie_tag_table_start_zero_len_next;
+    pcie_tag_table_start_cplh_fc_reg <= pcie_tag_table_start_cplh_fc_next;
+    pcie_tag_table_start_cpld_fc_reg <= pcie_tag_table_start_cpld_fc_next;
     pcie_tag_table_start_en_reg <= pcie_tag_table_start_en_next;
+
+    pcie_tag_table_finish_cplh_fc_reg <= pcie_tag_table_cplh_fc[pcie_tag_table_finish_ptr];
+    pcie_tag_table_finish_cpld_fc_reg <= pcie_tag_table_cpld_fc[pcie_tag_table_finish_ptr];
+    pcie_tag_table_finish_en_reg <= pcie_tag_table_finish_en;
 
     if (init_pcie_tag_reg) begin
         pcie_tag_table_active_a[init_count_reg] <= 1'b0;
@@ -1679,6 +1748,8 @@ always_ff @(posedge clk) begin
         pcie_tag_table_ram_addr[pcie_tag_table_start_ptr_reg] <= pcie_tag_table_start_ram_addr_reg;
         pcie_tag_table_op_tag[pcie_tag_table_start_ptr_reg] <= pcie_tag_table_start_op_tag_reg;
         pcie_tag_table_zero_len[pcie_tag_table_start_ptr_reg] <= pcie_tag_table_start_zero_len_reg;
+        pcie_tag_table_cplh_fc[pcie_tag_table_start_ptr_reg] <= pcie_tag_table_start_cplh_fc_reg;
+        pcie_tag_table_cpld_fc[pcie_tag_table_start_ptr_reg] <= pcie_tag_table_start_cpld_fc_reg;
         pcie_tag_table_active_a[pcie_tag_table_start_ptr_reg] <= !pcie_tag_table_active_b[pcie_tag_table_start_ptr_reg];
     end
 
@@ -1797,6 +1868,7 @@ always_ff @(posedge clk) begin
         active_cpld_fc_av_reg <= 1'b1;
 
         pcie_tag_table_start_en_reg <= 1'b0;
+        pcie_tag_table_finish_en_reg <= 1'b0;
 
         pcie_tag_fifo_1_wr_ptr_reg <= '0;
         pcie_tag_fifo_1_rd_ptr_reg <= '0;
