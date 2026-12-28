@@ -7,9 +7,9 @@ design.
 ## Current feature set
 
 - Corundum-micro based NIC core with a PCIe (UltraScale) wrapper
-- RoCEv2 RDMA engine with go-back-N retransmission
+- RoCEv2 RDMA engine with go-back-N retransmission and ICRC check (`hls/`, `--rdma` builds)
 - VLAN insert/strip and classification
-- IPv4 and IPv6
+- IPv4 and IPv6 (RDMA: IPv4 only)
 - DCQCN congestion control (ECN marking, CNP generation, TX pacing)
 - Memory region table with bounds check and address translation (`rtl/rdma/telconic_mr_xlate.sv`)
 - Completion queue interrupt
@@ -33,7 +33,9 @@ design.
 | Completion queues written to host memory by DMA | Coyote, ERNIC | Medium. Today CQ entries are read through registers. |
 | Delay-based congestion control (Swift/Timely style) or INT-based (HPCC) | Research NICs | Medium. Delay-based needs PTP timestamps. DCQCN stays the default. |
 | Selective retransmission instead of go-back-N | IRN research, UET | Medium. Changes the retransmission module. |
-| Native HLS RoCE core (`telconic_rocev2_ip`) | Coyote | Missing today. The `ROCE_HLS=1` lint option expects it. |
+| RDMA receive queue (incoming SEND) | Coyote, ERNIC | Medium. The data of an incoming SEND is discarded today. |
+| RoCE core for IPv6 | fpga-network-stack | Small to medium. The core has an IPv6 mode; the ICRC logic handles IPv4 only. |
+| Linux RDMA driver (`ib_device`) | Coyote, ERNIC | Large. Today software uses the RDMA registers directly. |
 
 ## New in telecom and networking
 

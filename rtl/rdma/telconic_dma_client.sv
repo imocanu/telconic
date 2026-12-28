@@ -25,8 +25,8 @@
  * that order.
  *
  * Ordering between the paths: a READ response (dest 1) is fetched only after
- * all payload received before it is in host memory. wr_recv_cnt / wr_done_cnt
- * let telconic_cq_fence do the same for completions.
+ * the packets the engine announced before it (wr_req_cnt) are in host memory.
+ * telconic_cq_fence does the same for completions.
  *
  * Addresses are DMA (bus) addresses; software must use pinned, physically
  * contiguous buffers.
@@ -78,10 +78,10 @@ module telconic_dma_client #(
     telconic_axis_if.snk                s_axis_wr,
 
     /*
-     * Payload packets received from the engine / finished (written to host
-     * memory or discarded) so far; both counts wrap
+     * Write jobs requested by the engine / finished (written to host memory or
+     * discarded) so far; both counts wrap
      */
-    output wire logic [CNT_W-1:0]   wr_recv_cnt,
+    input  wire logic [CNT_W-1:0]   wr_req_cnt,
     output wire logic [CNT_W-1:0]   wr_done_cnt,
 
     /*
@@ -222,7 +222,7 @@ always_ff @(posedge clk) begin
                 rd_rem_reg <= s_rd_job.len;
                 rd_dest_reg <= s_rd_job_dest;
                 rd_discard_reg <= s_rd_job_discard;
-                rd_fence_reg <= wr_recv_cnt;
+                rd_fence_reg <= wr_req_cnt;
 
                 if (s_rd_job.len != 0) begin
                     rd_state_reg <= s_rd_job_dest && !s_rd_job_discard ? RD_FENCE : RD_ISSUE;
@@ -395,11 +395,6 @@ logic        wr_job_ready_reg = 1'b0;
 logic        wr_err_reg = 1'b0;
 logic        wr_trunc_reg = 1'b0;
 
-// a packet counts as received with its last beat, in that same cycle, so that
-// a completion or READ request right behind it already waits for it
-logic [CNT_W-1:0] wr_recv_cnt_reg = '0;
-
-assign wr_recv_cnt = wr_recv_cnt_reg + CNT_W'(s_axis_wr.tvalid && s_axis_wr.tready && s_axis_wr.tlast);
 assign wr_done_cnt = wr_done_cnt_reg;
 
 assign s_wr_job_ready = wr_job_ready_reg;
@@ -450,8 +445,6 @@ always_ff @(posedge clk) begin
         wr_start_cnt_reg <= wr_start_cnt_reg + 1;
     end
 
-    wr_recv_cnt_reg <= wr_recv_cnt;
-
     // data stored; the sink finishes packets in order
     if (sink_desc.sts_valid) begin
         wr_slot_len_reg[sink_desc.sts_tag] <= sink_desc.sts_len;
@@ -485,7 +478,6 @@ always_ff @(posedge clk) begin
     if (rst) begin
         wr_start_cnt_reg <= '0;
         wr_stored_cnt_reg <= '0;
-        wr_recv_cnt_reg <= '0;
         wr_issue_cnt_reg <= '0;
         wr_done_cnt_reg <= '0;
         wr_slot_done_reg <= '0;

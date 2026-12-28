@@ -112,7 +112,7 @@ logic     cq_valid, cq_ready;
 cqe_t     eng_cq;
 logic     eng_cq_valid, eng_cq_ready;
 
-logic [15:0] wr_recv_cnt, wr_done_cnt;
+logic [15:0] wr_req_cnt, wr_done_cnt;
 
 cc_cfg_t  cc_cfg;
 
@@ -196,7 +196,7 @@ regs_inst (
 // SQ fork: engine + payload fetch job for WRITE/SEND
 // ---------------------------------------------------------------------------
 
-wire sq_needs_fetch = sq.opcode == SQ_OP_WRITE || sq.opcode == SQ_OP_SEND || sq.opcode == SQ_OP_IMMED;
+wire sq_needs_fetch = sq.opcode == SQ_OP_WRITE || sq.opcode == SQ_OP_SEND;
 
 logic eng_sq_ready;
 wire  fetch_fifo_s_ready;
@@ -211,6 +211,8 @@ always_comb begin
     fetch_job_in.len = sq.len;
     fetch_job_in.qpn = sq.qpn;
     fetch_job_in.last = 1'b1;
+    fetch_job_in.no_buf = 1'b0;
+    fetch_job_in.rd_done = 1'b0;
 end
 
 wire [$bits(mem_req_t)-1:0] fetch_fifo_m_data;
@@ -270,6 +272,21 @@ mr_rd_inst (
 mem_req_t wr_job_raw;
 logic     wr_job_raw_valid;
 logic     wr_job_raw_ready;
+
+// Write requests from the engine so far, including one that is waiting. The
+// data follows its request, so this is ahead of what the DMA client has seen.
+logic [15:0] wr_req_cnt_reg = '0;
+
+assign wr_req_cnt = wr_req_cnt_reg + 16'(wr_job_raw_valid);
+
+always_ff @(posedge clk) begin
+    if (wr_job_raw_valid && wr_job_raw_ready) begin
+        wr_req_cnt_reg <= wr_req_cnt_reg + 1;
+    end
+    if (rst) begin
+        wr_req_cnt_reg <= '0;
+    end
+end
 
 mem_req_t wr_job;
 logic     wr_job_discard;
@@ -355,7 +372,7 @@ dma_client_inst (
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
 
-    .wr_recv_cnt(wr_recv_cnt),
+    .wr_req_cnt(wr_req_cnt),
     .wr_done_cnt(wr_done_cnt),
 
     .stat_rd_err(stat_dma_rd_err),
@@ -371,8 +388,9 @@ telconic_cq_fence
 cq_fence_inst (
     .clk(clk),
     .rst(rst),
-    .wr_recv_cnt(wr_recv_cnt),
+    .wr_req_cnt(wr_req_cnt),
     .wr_done_cnt(wr_done_cnt),
+    .rd_done(wr_job_raw_valid && wr_job_raw_ready && wr_job_raw.rd_done),
     .s_cq(eng_cq),
     .s_cq_valid(eng_cq_valid),
     .s_cq_ready(eng_cq_ready),

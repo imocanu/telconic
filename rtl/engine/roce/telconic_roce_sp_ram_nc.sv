@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // telconic: derived from Coyote/hw/hdl/common/ram/sp_ram_nc.sv (renamed). Original notices kept below.
+// Changed: the memory starts at 0, which simulation needs.
 /**
  * This file is part of the Coyote <https://github.com/fpgasystems/Coyote>
  *
@@ -42,7 +43,7 @@ module ram_sp_nc
 
   localparam DEPTH = 2**ADDR_BITS;
 
-  (* ram_style = "block" *) reg [DATA_BITS-1:0] ram[DEPTH];
+  (* ram_style = "block" *) reg [DATA_BITS-1:0] ram[DEPTH] = '{default: '0};
   reg [DATA_BITS-1:0] a_data_reg;
 
   always_ff @(posedge clk) begin

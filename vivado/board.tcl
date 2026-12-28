@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
 # Select the board and load its settings. Sourced by the other scripts here;
-# the board is their first -tclargs argument (default: vcu118).
+# the board is their first -tclargs argument (default: vcu118). With "rdma" as
+# the second one, the RoCE core is part of the design; that is a project of its
+# own, <board>-rdma. Generate the core with hls/build.sh first.
 #
 # boards/<board>/board.tcl sets:
 #   board_name   name for messages
@@ -24,6 +26,7 @@ set rtl    $root/rtl
 set common $root/boards/common
 
 set board [expr {[llength $argv] ? [lindex $argv 0] : "vcu118"}]
+set rdma  [expr {[lindex $argv 1] eq "rdma"}]
 set board_dir $root/boards/$board
 if {![file exists $board_dir/board.tcl]} {
     error "unknown board: $board (no $board_dir/board.tcl)"
@@ -37,18 +40,30 @@ set ip_scripts {}
 set bitstream  0
 source $board_dir/board.tcl
 
-set prj_name telconic_$board
-set prj_dir  $here/projects/$board
+set variant  [expr {$rdma ? "$board-rdma" : $board}]
+set prj_name telconic_$variant
+set prj_dir  $here/projects/$variant
 set xpr      $prj_dir/$prj_name.xpr
-set rpt_dir  $here/reports/$board
+set rpt_dir  $here/reports/$variant
+
+if {$rdma} {
+    set core [glob -nocomplain $root/hls/build/$part/verilog/*.v]
+    if {![llength $core]} {
+        error "no RoCE core for $part, run: hls/build.sh $part"
+    }
+    set sources [concat $sources [read_f $rtl/engine/engine_hls.f] $core]
+}
 
 # all design sources of this board
 set all_sources [lsort -unique [concat [read_f $rtl/telconic_pcie_us.f] $sources]]
 
 # Settings that can change in board.tcl after the project was created.
 proc apply_board_settings {} {
-    global top generics synth_args constraints
+    global top generics synth_args constraints rdma
     set_property top $top [get_filesets sources_1]
+    if {$rdma} {
+        set_property verilog_define TELCONIC_ROCE_HLS=1 [get_filesets sources_1]
+    }
     # Build date and hash are added by synth.tcl. Leave them in place when
     # nothing else changed, or a finished synthesis would become out of date.
     set old [lsearch -all -inline -not -regexp \

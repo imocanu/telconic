@@ -12,6 +12,7 @@ board=vcu118
 gui=1
 synth=0
 bitstream=0
+rdma=0
 
 # every directory in boards/ with a board.tcl
 list_boards() {
@@ -23,13 +24,15 @@ list_boards() {
 
 usage() {
     cat <<USAGE
-Usage: vivado/project.sh [--board NAME] [--synth | --bitstream] [--no-gui]
+Usage: vivado/project.sh [--board NAME] [--rdma] [--synth | --bitstream] [--no-gui]
 
 Creates vivado/projects/<board> if it does not exist, otherwise brings it up to
 date with the RTL and board files, then opens the project in the Vivado GUI.
 
   --board NAME  board to build for (default: vcu118)
                 available: $(list_boards)
+  --rdma        include the RoCE core (generated with Vitis HLS); a project of its
+                own, vivado/projects/<board>-rdma
   --synth       run synthesis first (reports go to vivado/reports/<board>)
   --bitstream   run synthesis, place and route, and write the bitstream first
                 (only for boards with a complete design)
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
         --board)   [ $# -ge 2 ] || die "--board needs a name (available: $(list_boards))"
                    board=$2; shift ;;
         --board=*) board=${1#*=} ;;
+        --rdma)    rdma=1 ;;
         --synth)   synth=1 ;;
         --bitstream) synth=1; bitstream=1 ;;
         --no-gui)  gui=0 ;;
@@ -62,8 +66,10 @@ done
 if [ "$bitstream" = 1 ] && ! grep -Eq '^set[[:space:]]+bitstream[[:space:]]+1' "$boards_dir/$board/board.tcl"; then
     die "$board has no complete design yet, only --synth"
 fi
-prj="$here/projects/$board"
-xpr="$prj/telconic_$board.xpr"
+variant=$board
+if [ "$rdma" = 1 ]; then variant=$board-rdma; fi
+prj="$here/projects/$variant"
+xpr="$prj/telconic_$variant.xpr"
 
 # --- Vivado environment ----------------------------------------------------
 
@@ -90,7 +96,24 @@ if [ -n "$settings" ]; then
 fi
 command -v vivado >/dev/null || die "vivado is not on PATH after loading $settings"
 
-run_tcl() { vivado -mode batch -nojournal -nolog -notrace -source "$here/$1" -tclargs "$board"; }
+tcl_args=("$board")
+if [ "$rdma" = 1 ]; then tcl_args+=(rdma); fi
+
+run_tcl() { vivado -mode batch -nojournal -nolog -notrace -source "$here/$1" -tclargs "${tcl_args[@]}"; }
+
+# --- RoCE core ---------------------------------------------------------------
+
+if [ "$rdma" = 1 ]; then
+    if ! command -v vitis-run >/dev/null; then
+        # Vitis is installed next to Vivado
+        vitis="$(dirname "$(dirname "$(dirname "$(command -v vivado)")")")/Vitis/settings64.sh"
+        [ -f "$vitis" ] || die "Vitis not found (vitis-run); it is needed to generate the RoCE core"
+        # shellcheck disable=SC1090
+        source "$vitis"
+    fi
+    part=$(sed -nE 's/^set[[:space:]]+part[[:space:]]+([^[:space:]]+).*/\1/p' "$boards_dir/$board/board.tcl")
+    "$here/../hls/build.sh" "$part"
+fi
 
 # --- Project ---------------------------------------------------------------
 
@@ -104,7 +127,7 @@ if [ -f "$xpr" ]; then
 elif [ -e "$prj" ]; then
     die "$prj exists but has no $(basename "$xpr"); check it and delete it first"
 else
-    echo "Creating the project for $board"
+    echo "Creating the project for $variant"
     if ! run_tcl create_project.tcl; then
         # do not leave a half-made project for the next run to pick up
         rm -rf "$prj"

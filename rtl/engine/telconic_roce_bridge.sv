@@ -4,8 +4,7 @@
  *
  * Only compiled with `TELCONIC_ROCE_HLS. Uses the sources in engine/roce
  * (roce.f: telconic_roce_pkg, interfaces, telconic_roce_stack and helpers)
- * plus the RoCEv2 HLS core telconic_rocev2_ip, which is not part of the
- * project (see README.md).
+ * plus the RoCEv2 HLS core telconic_rocev2_ip, which hls/build.sh generates.
  *
  * Conventions:
  *   - telconic QPN = {vfid, pid}; pid is the low PID_BITS bits.
@@ -13,7 +12,10 @@
  *     The RoCE stack uses the byte-reversed form, so local_ip and the low
  *     32 bits of remote_ip_address are byte-swapped here.
  *   - All memory is host memory (strm = STRM_HOST, host = 1).
- *   - vaddr is used as the DMA address (no MR translation in the MVP).
+ *   - Work requests are split into packets by telconic_roce_req_split.
+ *   - The stack has no receive queue: incoming SEND data has no host buffer and
+ *     is marked no_buf, so it is discarded and counted.
+ *   - The HLS core is built for IPv4.
  */
 
 `ifdef TELCONIC_ROCE_HLS
@@ -112,7 +114,7 @@ telconic_roce_axi4s #(.AXI4S_DATA_BITS(AXI_NET_BITS)) axis_mem_wr   (.aclk(clk),
 telconic_roce_metaintf #(.STYPE(rdma_qp_ctx_t))  qp_ctx_if  (.aclk(clk), .aresetn(nresetn));
 telconic_roce_metaintf #(.STYPE(rdma_qp_conn_t)) qp_conn_if (.aclk(clk), .aresetn(nresetn));
 telconic_roce_metaintf #(.STYPE(dreq_t))         sq_if      (.aclk(clk), .aresetn(nresetn));
-telconic_roce_metaintf #(.STYPE(dack_t))         ack_if     (.aclk(clk), .aresetn(nresetn));
+telconic_roce_metaintf #(.STYPE(ack_t))          ack_if     (.aclk(clk), .aresetn(nresetn));
 telconic_roce_metaintf #(.STYPE(req_t))          rd_req_if  (.aclk(clk), .aresetn(nresetn));
 telconic_roce_metaintf #(.STYPE(req_t))          wr_req_if  (.aclk(clk), .aresetn(nresetn));
 telconic_roce_metaintf #(.STYPE(logic[MEM_CMD_BITS-1:0])) mem_rd_cmd_if (.aclk(clk), .aresetn(nresetn));
@@ -124,12 +126,23 @@ telconic_roce_metaintf #(.STYPE(logic[MEM_STS_BITS-1:0])) mem_wr_sts_if (.aclk(c
 // Streams
 // ---------------------------------------------------------------------------
 
-// network RX (telconic -> RoCE stack)
-assign axis_rx.tdata  = s_axis_rx.tdata;
-assign axis_rx.tkeep  = s_axis_rx.tkeep;
-assign axis_rx.tlast  = s_axis_rx.tlast;
-assign axis_rx.tvalid = s_axis_rx.tvalid;
-assign s_axis_rx.tready = axis_rx.tready;
+// network RX (telconic -> ICRC check -> RoCE stack)
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_ok();
+
+telconic_roce_icrc_check
+icrc_check_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis(s_axis_rx),
+    .m_axis(axis_rx_ok),
+    .drop_cnt(stat_crc_drop)
+);
+
+assign axis_rx.tdata  = axis_rx_ok.tdata;
+assign axis_rx.tkeep  = axis_rx_ok.tkeep;
+assign axis_rx.tlast  = axis_rx_ok.tlast;
+assign axis_rx.tvalid = axis_rx_ok.tvalid;
+assign axis_rx_ok.tready = axis_rx.tready;
 
 // network TX (RoCE stack -> telconic)
 assign m_axis_tx.tdata  = axis_tx.tdata;
@@ -198,53 +211,82 @@ always_comb begin
         // IPv6
         qp_conn_if.data.remote_ip_address = bswap128(s_qp_conn.remote_ip_address);
     end else begin
-        qp_conn_if.data.remote_ip_address[31:0] = bswap32(s_qp_conn.remote_ip_address[31:0]);
+        // the core takes the upper 32 bits
+        qp_conn_if.data.remote_ip_address = {4{bswap32(s_qp_conn.remote_ip_address[31:0])}};
     end
 end
 
 assign qp_conn_if.valid = s_qp_conn_valid;
 assign s_qp_conn_ready  = qp_conn_if.ready;
 
-// SQ: telconic WQE -> dreq_t (see the packing in telconic_roce_stack.sv)
+// one request per packet
+telconic_pkg::sq_wqe_t pkt;
+wire                   pkt_valid, pkt_ready;
+telconic_pkg::cqe_t    err_cq;
+wire                   err_cq_valid, err_cq_ready;
+
+telconic_roce_req_split
+req_split_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_sq(s_sq),
+    .s_sq_valid(s_sq_valid),
+    .s_sq_ready(s_sq_ready),
+    .m_sq(pkt),
+    .m_sq_valid(pkt_valid),
+    .m_sq_ready(pkt_ready),
+    .m_err(err_cq),
+    .m_err_valid(err_cq_valid),
+    .m_err_ready(err_cq_ready)
+);
+
+// packet -> dreq_t (see the packing in telconic_roce_stack.sv): req_1.vaddr is
+// the remote address, req_2.vaddr the local one
 always_comb begin
     sq_if.data = '0;
 
-    sq_if.data.req_1.opcode = OPCODE_BITS'(s_sq.opcode);
+    sq_if.data.req_1.opcode = OPCODE_BITS'(pkt.opcode);
     sq_if.data.req_1.strm   = STRM_BITS'(STRM_HOST);
-    sq_if.data.req_1.pid    = s_sq.qpn[PID_BITS-1:0];
-    sq_if.data.req_1.vfid   = DEST_BITS'(s_sq.qpn >> PID_BITS);
-    sq_if.data.req_1.dest   = '0;
-    sq_if.data.req_1.last   = s_sq.signal;
-    sq_if.data.req_1.vaddr  = VADDR_BITS'(s_sq.local_addr);
-    sq_if.data.req_1.len    = LEN_BITS'(s_sq.len);
+    sq_if.data.req_1.pid    = pkt.qpn[PID_BITS-1:0];
+    sq_if.data.req_1.vfid   = DEST_BITS'(pkt.qpn >> PID_BITS);
+    sq_if.data.req_1.last   = pkt.signal;
+    sq_if.data.req_1.vaddr  = VADDR_BITS'(pkt.remote_addr);
+    sq_if.data.req_1.len    = LEN_BITS'(pkt.len);
     sq_if.data.req_1.host   = 1'b1;
     sq_if.data.req_1.actv   = 1'b1;
 
-    sq_if.data.req_2.opcode = OPCODE_BITS'(s_sq.opcode);
+    sq_if.data.req_2.opcode = OPCODE_BITS'(pkt.opcode);
     sq_if.data.req_2.strm   = STRM_BITS'(STRM_HOST);
-    sq_if.data.req_2.vaddr  = VADDR_BITS'(s_sq.remote_addr);
-    // immediate data travels as {req_2.offs[3:0], req_2.len[27:0]}
-    sq_if.data.req_2.len    = LEN_BITS'(s_sq.imm[27:0]);
-    sq_if.data.req_2.offs   = OFFS_BITS'(s_sq.imm[31:28]);
+    sq_if.data.req_2.vaddr  = VADDR_BITS'(pkt.local_addr);
 end
 
-assign sq_if.valid = s_sq_valid;
-assign s_sq_ready  = sq_if.ready;
+assign sq_if.valid = pkt_valid;
+assign pkt_ready   = sq_if.ready;
 
-// ACK -> CQE
-assign m_cq.opcode = 5'(ack_if.data.ack.opcode);
-assign m_cq.qpn    = 16'({ack_if.data.ack.vfid, ack_if.data.ack.pid});
-assign m_cq.error  = 1'b0;
-assign m_cq.rsvd   = '0;
-assign m_cq.last   = ack_if.data.last;
-assign m_cq_valid  = ack_if.valid;
+// Completion -> CQE (the stack only delivers the last one of a signaled
+// request); requests that were not executed complete between the ACKs
+always_comb begin
+    if (ack_if.valid) begin
+        m_cq = '0;
+        m_cq.opcode = 5'(ack_if.data.opcode);
+        m_cq.qpn    = 16'({ack_if.data.vfid, ack_if.data.pid});
+        m_cq.last   = 1'b1;
+    end else begin
+        m_cq = err_cq;
+    end
+end
+
+assign m_cq_valid   = ack_if.valid || err_cq_valid;
 assign ack_if.ready = m_cq_ready;
+assign err_cq_ready = m_cq_ready && !ack_if.valid;
 
 // memory requests
 assign m_rd_req.addr  = 64'(rd_req_if.data.vaddr);
 assign m_rd_req.len   = 32'(rd_req_if.data.len);
 assign m_rd_req.qpn   = 16'({rd_req_if.data.vfid, rd_req_if.data.pid});
 assign m_rd_req.last  = rd_req_if.data.last;
+assign m_rd_req.no_buf = 1'b0;
+assign m_rd_req.rd_done = 1'b0;
 assign m_rd_req_valid = rd_req_if.valid;
 assign rd_req_if.ready = m_rd_req_ready;
 
@@ -252,6 +294,8 @@ assign m_wr_req.addr  = 64'(wr_req_if.data.vaddr);
 assign m_wr_req.len   = 32'(wr_req_if.data.len);
 assign m_wr_req.qpn   = 16'({wr_req_if.data.vfid, wr_req_if.data.pid});
 assign m_wr_req.last  = wr_req_if.data.last;
+assign m_wr_req.no_buf = is_opcode_send(wr_req_if.data.opcode);
+assign m_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
 assign m_wr_req_valid = wr_req_if.valid;
 assign wr_req_if.ready = m_wr_req_ready;
 
@@ -275,22 +319,20 @@ assign mem_wr_sts_if.data  = '0;
 // Counters
 // ---------------------------------------------------------------------------
 
-wire        ibv_rx_valid, ibv_tx_valid, crc_drop_valid, psn_drop_valid, retrans_valid;
-wire [31:0] ibv_rx_data, ibv_tx_data, crc_drop_data, psn_drop_data, retrans_data;
+wire        ibv_rx_valid, ibv_tx_valid, psn_drop_valid, retrans_valid;
+wire [31:0] ibv_rx_data, ibv_tx_data, psn_drop_data, retrans_data;
 
-logic [31:0] ibv_rx_reg = '0, ibv_tx_reg = '0, crc_drop_reg = '0, psn_drop_reg = '0, retrans_reg = '0;
+logic [31:0] ibv_rx_reg = '0, ibv_tx_reg = '0, psn_drop_reg = '0, retrans_reg = '0;
 
 always_ff @(posedge clk) begin
     if (ibv_rx_valid)   ibv_rx_reg   <= ibv_rx_data;
     if (ibv_tx_valid)   ibv_tx_reg   <= ibv_tx_data;
-    if (crc_drop_valid) crc_drop_reg <= crc_drop_data;
     if (psn_drop_valid) psn_drop_reg <= psn_drop_data;
     if (retrans_valid)  retrans_reg  <= retrans_data;
 
     if (rst) begin
         ibv_rx_reg <= '0;
         ibv_tx_reg <= '0;
-        crc_drop_reg <= '0;
         psn_drop_reg <= '0;
         retrans_reg <= '0;
     end
@@ -298,7 +340,6 @@ end
 
 assign stat_ibv_rx = ibv_rx_reg;
 assign stat_ibv_tx = ibv_tx_reg;
-assign stat_crc_drop = crc_drop_reg;
 assign stat_psn_drop = psn_drop_reg;
 assign stat_retrans = retrans_reg;
 
@@ -339,8 +380,9 @@ roce_stack_inst (
     .ibv_rx_pkg_count_data(ibv_rx_data),
     .ibv_tx_pkg_count_valid(ibv_tx_valid),
     .ibv_tx_pkg_count_data(ibv_tx_data),
-    .crc_drop_pkg_count_valid(crc_drop_valid),
-    .crc_drop_pkg_count_data(crc_drop_data),
+    // the core does not check the ICRC
+    .crc_drop_pkg_count_valid(),
+    .crc_drop_pkg_count_data(),
     .psn_drop_pkg_count_valid(psn_drop_valid),
     .psn_drop_pkg_count_data(psn_drop_data),
     .retrans_count_valid(retrans_valid),
