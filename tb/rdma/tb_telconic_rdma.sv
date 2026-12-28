@@ -9,7 +9,8 @@
  *
  * +part=N selects the tests: 0 WRITE, 1 READ, 2 several requests, refused
  * requests and SEND, 3 to 6 WRITE and 7, 8 READ with a lost or damaged packet,
- * 9 memory regions, 10 to 15 incoming SEND (receive queue). run.sh runs them all at the same time.
+ * 9 memory regions, 10 to 15 incoming SEND (receive queue), 16 to 22 lost
+ * connections and unusual ACKs. run.sh runs them all at the same time.
  * +stall stops the link at random.
  */
 
@@ -38,6 +39,12 @@ int bad_at[2] = '{-1, -1};
 // change the opcode of a packet of one beat, with a correct ICRC
 int op_at[2] = '{-1, -1};
 logic [7:0] op_new = 8'h05;
+// the same for the syndrome of an ACK
+int syn_at[2] = '{-1, -1};
+// drop all packets to this QP
+logic [23:0] dead_qp[2] = '{0, 0};
+// stop the link for a while
+bit hold[2] = '{0, 0};
 bit show = 1'b0;
 bit stall = 1'b0;
 
@@ -46,10 +53,19 @@ for (genvar i = 0; i < 2; i++) begin : link
     logic go = 1'b1;
     byte unsigned q[$];
 
-    wire drop = pkts[i] == drop_at[i];
+    logic first = 1'b1;
+    logic dead_reg = 1'b0;
+    wire  dead = first ? dead_qp[i] != 0 && {tx[i].tdata[33*8 +: 8], tx[i].tdata[34*8 +: 8], tx[i].tdata[35*8 +: 8]} == dead_qp[i] : dead_reg;
+    always @(posedge clk) if (!rst && tx[i].tvalid && tx[i].tready) begin
+        first <= tx[i].tlast;
+        dead_reg <= dead;
+    end
+
+    wire drop = pkts[i] == drop_at[i] || dead;
     wire bad = pkts[i] == bad_at[i] && tx[i].tlast;
 
-    assign rx[1-i].tdata  = pkts[i] == op_at[i] ? new_opcode(tx[i].tdata, tx[i].tkeep) : tx[i].tdata ^ 512'(bad);
+    assign rx[1-i].tdata  = pkts[i] == op_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 28, op_new) :
+            pkts[i] == syn_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 40, 8'h62) : tx[i].tdata ^ 512'(bad);
     assign rx[1-i].tkeep  = tx[i].tkeep;
     assign rx[1-i].tstrb  = tx[i].tkeep;
     assign rx[1-i].tid    = '0;
@@ -61,7 +77,7 @@ for (genvar i = 0; i < 2; i++) begin : link
 
     // never take back an offered beat
     always @(posedge clk) begin
-        if (stall && !(rx[1-i].tvalid && !rx[1-i].tready)) go <= $urandom_range(3) == 0;
+        if (!(rx[1-i].tvalid && !rx[1-i].tready)) go <= !hold[i] && (!stall || $urandom_range(3) == 0);
     end
 
     always @(posedge clk) begin
@@ -90,11 +106,11 @@ initial begin
     end
 end
 
-function automatic logic [511:0] new_opcode(input logic [511:0] d, input logic [63:0] keep);
+function automatic logic [511:0] new_byte(input logic [511:0] d, input logic [63:0] keep, input int at, input logic [7:0] v);
     logic [31:0] crc;
     int n;
     n = $countones(keep);
-    d[28*8 +: 8] = op_new;
+    d[at*8 +: 8] = v;
     crc = 32'hFFFFFFFF;
     for (int k = -8; k < n-4; k++) begin
         logic [7:0] b;
@@ -250,6 +266,45 @@ task automatic expect_error(input string name, input logic [4:0] op, input int l
     n0.poll_cq(e, ok);
     if (!ok || !e.error) fail("request was not refused");
     $display("%-4s %s", errors == e0 ? "ok" : "FAIL", name);
+endtask
+
+// next completion of node 0; status 0: no error
+task automatic expect_cq(input string what, input logic [15:0] qpn, input logic [7:0] status, input bit is_read = 1'b0,
+        input int timeout_us = 500);
+    cqe_t e;
+    bit ok;
+    n0.poll_cq(e, ok, timeout_us);
+    if (!ok) fail({what, ": no completion"});
+    else if (e.recv || e.qpn != qpn || e.error != (status != 0) || e.status != status
+            || (is_read ? e.opcode < 5'h0D || e.opcode > 5'h10 : e.opcode != 5'h11))
+        fail($sformatf("%s: completion %h: opcode %h qpn %0d error %b status %0d, expected status %0d", what, e[31:0], e.opcode,
+            e.qpn, e.error, e.status, status));
+endtask
+
+task automatic expect_err_state(input logic [31:0] qps, input int failed);
+    logic [31:0] v;
+    int c;
+    n0.rd(16'h0080, v);
+    if (v != qps) fail($sformatf("QP_ERR %h, expected %h", v, qps));
+    n0.rd(16'h0020, v);
+    if (v[10] != (qps != 0)) fail("STATUS bit 10");
+    n0.counter(23, c);
+    if (c != failed) fail($sformatf("%0d failed QPs counted, expected %0d", c, failed));
+endtask
+
+// new connection on QP 1, then everything must work again
+task automatic recover(input logic [23:0] psn);
+    int c;
+    n0.setup_qp(1, IP1, psn, psn + 24'h800);
+    n1.setup_qp(1, IP0, psn + 24'h800, psn);
+    repeat (300) @(posedge clk);
+    n0.counter(23, c);
+    expect_err_state(0, c);
+    xfer("WRITE after a new QP setup", 0, 1, 20000);
+    xfer("READ after a new QP setup", 1, 1, 20000);
+    send("SEND after a new QP setup", 1, 9000);
+    xfer("WRITE, more packets than the window", 0, 1, 100000);
+    xfer("WRITE on the other QP", 0, 2, 5000);
 endtask
 
 initial begin
@@ -532,6 +587,194 @@ initial begin
     n1.counter(21, c2);
     if (c2 != c + 1) fail($sformatf("%0d unsupported packets counted, expected 1", c2 - c));
     xfer("WRITE after errors", 0, 1, 20000);
+    end
+
+    if (part == 16) begin
+    // no answer on QP 1. Two attempts, about 20 us each.
+    e0 = errors;
+    n0.wr(16'h0058, {16'd20, 12'd20, 4'd2});
+    n0.rd(16'h0058, v);
+    if (v != {16'd20, 12'd20, 4'd2}) fail("RETRY_CFG");
+    dead_qp[0] = 1;
+    fill('h20000, 100000, 5);
+    clear('h80000, 200000);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 100, 0);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    n0.post(SQ_OP_READ,  1, 'h60000, 'h20000, 3000);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 200);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 100000);     // more than the window
+    n0.post(SQ_OP_READ,  1, 'h60000, 'h20000, 40000);
+    n0.post(SQ_OP_SEND,  1, 'h20000, 0, 9000, 0);
+    n0.post(SQ_OP_SEND,  1, 'h20000, 0, 61);
+    // behind them, on a QP that works
+    n0.post(SQ_OP_WRITE, 2, 'h22000, 'hB0000, 5000);
+    expect_cq("WRITE", 1, CQE_ST_RETRY);
+    expect_cq("READ", 1, CQE_ST_FLUSH, 1);
+    expect_cq("WRITE", 1, CQE_ST_FLUSH);
+    expect_cq("long WRITE", 1, CQE_ST_FLUSH);
+    expect_cq("READ", 1, CQE_ST_FLUSH, 1);
+    expect_cq("SEND", 1, CQE_ST_FLUSH);
+    expect_cq("WRITE on the other QP", 2, 0);
+    #4us;
+    c = 0;
+    for (int k = 0; k < 5000; k++) if (n1.mem['hB0000+k] != pat(5, 'h2000 + k)) c++;
+    if (c != 0) fail($sformatf("WRITE on the other QP: %0d bytes differ", c));
+    expect_quiet();
+    expect_err_state(32'h2, 1);
+    n0.counter(7, c);
+    if (c == 0) fail("no attempt to send again");
+    $display("%-4s requests on a dead connection", errors == e0 ? "ok" : "FAIL");
+
+    e0 = errors;
+    for (int j = 0; j < 20; j++) n0.post(j%3 == 2 ? SQ_OP_READ : SQ_OP_WRITE, 1, 'h20000, 'h80000, 1 + j*1000);
+    for (int j = 0; j < 20; j++) expect_cq("later request", 1, CQE_ST_FLUSH, j%3 == 2, 20);
+    expect_quiet();
+    #100us;
+    expect_quiet();
+    expect_err_state(32'h2, 1);
+    $display("%-4s requests after the failure", errors == e0 ? "ok" : "FAIL");
+    xfer("READ on the other QP", 1, 2, 9000);
+
+    // the other side comes back, with old PSNs: nothing is accepted
+    dead_qp[0] = 0;
+    e0 = errors;
+    clear('h80000, 100);
+    n1.post(SQ_OP_READ, 1, 'h90000, 'h20000, 64, 0);
+    #20us;
+    n0.counter(4, c);
+    n0.counter(4, c2);
+    if (c != c2) fail("a failed QP answers");
+    $display("%-4s packets for a failed QP are dropped", errors == e0 ? "ok" : "FAIL");
+    recover(24'h030000);
+    // a second failure
+    e0 = errors;
+    dead_qp[0] = 1;
+    n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 3000);
+    expect_cq("READ", 1, CQE_ST_RETRY, 1);
+    dead_qp[0] = 0;
+    expect_err_state(32'h2, 2);
+    $display("%-4s second failure", errors == e0 ? "ok" : "FAIL");
+    recover(24'hFFFFFE);
+    end
+
+    if (part == 17) begin
+    // a lost ACK is made up for by the next one
+    e0 = errors;
+    n0.counter(7, c);
+    p0 = pkts[1]; drop_at[1] = p0 + 1;
+    for (int j = 0; j < 4; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 1000);
+    for (int j = 0; j < 4; j++) expect_cq("WRITE", 1, 0, 0, 50);
+    expect_quiet();
+    n0.counter(7, c2);
+    if (c2 != c) fail("sent again");
+    $display("%-4s WRITEs with a lost ACK between others", errors == e0 ? "ok" : "FAIL");
+    xfer("WRITE afterwards", 0, 1, 100000);
+    xfer("READ afterwards", 1, 1, 20000);
+    end
+
+    if (part == 18) begin
+    // answers later than the timeout: many packets and ACKs come twice
+    n0.wr(16'h0058, {16'd4, 12'd1, 4'd15});
+    fork
+        forever begin
+            hold[1] = 1; #7us;
+            hold[1] = 0; #3us;
+        end
+    join_none
+    for (int j = 0; j < 6; j++) begin
+        xfer("WRITE, sent again too early", 0, 1, 100 + j*9000, 0, 0, 500);
+        send("SEND, sent again too early", 1, 100 + j*5000, 0, 0, 500);
+        xfer("READ, sent again too early", 1, 1, 100 + j*5000, 0, 0, 500);
+    end
+    disable fork;
+    hold[1] = 0;
+    #20us;
+    n0.counter(7, c);
+    if (c == 0) fail("nothing was sent again");
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd5});
+    xfer("WRITE afterwards", 0, 1, 100000);
+    xfer("READ afterwards", 1, 1, 20000);
+    expect_err_state(0, 0);
+    end
+
+    if (part == 19) begin
+    // the other side refuses the second of three requests
+    e0 = errors;
+    p0 = pkts[1]; syn_at[1] = p0 + 1;
+    for (int j = 0; j < 3; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 1000);
+    expect_cq("first WRITE", 1, 0, 0, 50);
+    expect_cq("refused WRITE", 1, CQE_ST_REMOTE, 0, 50);
+    expect_cq("third WRITE", 1, CQE_ST_FLUSH, 0, 50);
+    expect_quiet();
+    expect_err_state(32'h2, 1);
+    $display("%-4s request refused by the other side", errors == e0 ? "ok" : "FAIL");
+    recover(24'h040000);
+    end
+
+    if (part == 20) begin
+    // software stops a QP with requests in flight
+    e0 = errors;
+    dead_qp[0] = 1;
+    for (int j = 0; j < 5; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    #5us;
+    n0.setup_qp(1, IP1, 0, 0, 32'd5);
+    for (int j = 0; j < 3; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    for (int j = 0; j < 8; j++) expect_cq("WRITE", 1, CQE_ST_FLUSH, 0, 20);
+    expect_quiet();
+    dead_qp[0] = 0;
+    expect_err_state(32'h2, 0);
+    $display("%-4s QP stopped by software", errors == e0 ? "ok" : "FAIL");
+    recover(24'h050000);
+    // or sets it up again right away
+    e0 = errors;
+    dead_qp[0] = 1;
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 5000);
+    #5us;
+    dead_qp[0] = 0;
+    n0.setup_qp(1, IP1, 24'h060000, 24'h060800);
+    expect_cq("WRITE", 1, CQE_ST_FLUSH, 0, 20);
+    expect_cq("READ", 1, CQE_ST_FLUSH, 1, 20);
+    expect_quiet();
+    expect_err_state(0, 0);
+    $display("%-4s new QP setup with requests in flight", errors == e0 ? "ok" : "FAIL");
+    recover(24'h060000);
+    end
+
+    if (part == 21) begin
+    // the connection fails in the middle of a READ response
+    n0.wr(16'h0058, {16'd20, 12'd20, 4'd2});
+    e0 = errors;
+    p0 = pkts[1];
+    n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 30000);
+    n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 30000);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    while (pkts[1] < p0 + 3) @(posedge clk);
+    dead_qp[1] = 1;
+    expect_cq("READ", 1, CQE_ST_RETRY, 1);
+    expect_cq("READ", 1, CQE_ST_FLUSH, 1);
+    expect_cq("WRITE", 1, CQE_ST_FLUSH);
+    expect_quiet();
+    dead_qp[1] = 0;
+    expect_err_state(32'h2, 1);
+    $display("%-4s dead connection in the middle of a READ", errors == e0 ? "ok" : "FAIL");
+    recover(24'h070000);
+    end
+
+    if (part == 22) begin
+    // the answer to a READ is lost, but the WRITE behind it is acknowledged: this
+    // must not look like a finished READ
+    n0.wr(16'h0058, {16'd20, 12'd20, 4'd2});
+    e0 = errors;
+    p0 = pkts[1]; drop_at[1] = p0;
+    n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 3000);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 1000);
+    expect_cq("READ", 1, CQE_ST_RETRY, 1);
+    expect_cq("WRITE", 1, CQE_ST_FLUSH);
+    expect_quiet();
+    expect_err_state(32'h2, 1);
+    $display("%-4s lost READ in front of an acknowledged WRITE", errors == e0 ? "ok" : "FAIL");
+    recover(24'h080000);
     end
 
     if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");

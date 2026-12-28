@@ -2,6 +2,7 @@ telconic_icrc_pkg.sv
 telconic_roce_icrc_insert.sv
 roce/roce.f
 telconic_roce_req_split.sv
+telconic_roce_sq_gate.sv
 telconic_roce_icrc_check.sv
 telconic_roce_rq.sv
 telconic_roce_bridge.sv

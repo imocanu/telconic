@@ -31,7 +31,7 @@ talks to the hardware through registers and memory.
 | Coyote interfaces (`AXI4S`, `metaIntf`, ...) | `telconic_roce_axi4s`, `telconic_roce_metaintf`, ... |
 | Coyote package `lynxTypes` (template) | `telconic_roce_pkg` (rendered with fixed values) |
 | Xilinx `axis_data_fifo_*` IP | `telconic_roce_axis_fifo` (new, telconic) |
-| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`; the sources are unchanged except for one condition in `ib_transport_protocol.cpp`, marked `telconic:`) |
+| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`; changes for ACK handling, failed QPs and the retry settings in `ib_transport_protocol/` are marked `telconic:`) |
 
 ## Not included
 
@@ -58,7 +58,7 @@ talks to the hardware through registers and memory.
 | rtl/nic/telconic_nic_desc_rd.sv | taxi/src/cndm/rtl/cndm_micro_desc_rd.sv |
 | rtl/nic/telconic_nic_cpl_wr.sv | taxi/src/cndm/rtl/cndm_micro_cpl_wr.sv |
 | rtl/telconic_pcie_us.sv | taxi/src/cndm/rtl/cndm_micro_pcie_us.sv (modified) |
-| rtl/lib/\<area\>/telconic_\<name\>.sv | taxi/src/\<area\>/rtl/taxi_\<name\>.sv (axis, axi, apb, dma, prim, sync, ptp, pcie, lfsr) |
+| rtl/lib/\<area\>/telconic_\<name\>.sv | taxi/src/\<area\>/rtl/taxi_\<name\>.sv (axis, axi, apb, dma, prim, sync, ptp, pcie, lfsr); `telconic_ptp_td_leaf.sv` is modified |
 | rtl/lib/eth/telconic_\<name\>.sv | taxi/src/eth/rtl/taxi_\<name\>.sv, taxi/src/eth/rtl/us/taxi_\<name\>.sv |
 | rtl/lib/hip/telconic_\<name\>.sv | taxi/src/hip/rtl/us/taxi_\<name\>.sv |
 | constraints/telconic_\<name\>.tcl (except telconic_net_shim.tcl) | taxi/src/\<area\>/syn/vivado/taxi_\<name\>.tcl |

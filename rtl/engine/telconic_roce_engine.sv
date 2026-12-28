@@ -90,6 +90,8 @@ module telconic_roce_engine
     input  wire logic [31:0]          local_ip,         // a.b.c.d as 32'haabbccdd
     input  wire logic [127:0]         local_ip6,        // first address byte in [127:120]
     input  wire logic                 ipv6_en,
+    input  telconic_pkg::retry_cfg_t  retry_cfg,
+    output wire logic [2**telconic_pkg::CORE_QP_W-1:0] qp_err,   // QPs in the error state
     output wire logic                 engine_present,
     output wire logic [31:0]          stat_ibv_rx,
     output wire logic [31:0]          stat_ibv_tx,
@@ -99,7 +101,8 @@ module telconic_roce_engine
     output wire logic                 stat_rq_post_refused,
     output wire logic                 stat_rq_no_buf,
     output wire logic                 stat_rx_unsupported,
-    output wire logic                 stat_rq_len_err
+    output wire logic                 stat_rq_len_err,
+    output wire logic                 stat_qp_failed
 );
 
 `ifdef TELCONIC_ROCE_HLS
@@ -147,6 +150,8 @@ bridge_inst (
     .local_ip(local_ip),
     .local_ip6(local_ip6),
     .ipv6_en(ipv6_en),
+    .retry_cfg(retry_cfg),
+    .qp_err(qp_err),
     .stat_ibv_rx(stat_ibv_rx),
     .stat_ibv_tx(stat_ibv_tx),
     .stat_crc_drop(stat_crc_drop),
@@ -155,7 +160,8 @@ bridge_inst (
     .stat_rq_post_refused(stat_rq_post_refused),
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
-    .stat_rq_len_err(stat_rq_len_err)
+    .stat_rq_len_err(stat_rq_len_err),
+    .stat_qp_failed(stat_qp_failed)
 );
 
 `else
@@ -209,6 +215,7 @@ always_ff @(posedge clk) begin
         cq_reg.opcode <= s_sq.opcode;
         cq_reg.qpn <= s_sq.qpn;
         cq_reg.error <= 1'b1;
+        cq_reg.status <= telconic_pkg::CQE_ST_INVALID;
         cq_reg.last <= 1'b1;
         cq_valid_reg <= 1'b1;
     end
@@ -261,6 +268,8 @@ assign stat_rq_post_refused = s_rq_valid;
 assign stat_rq_no_buf = 1'b0;
 assign stat_rx_unsupported = 1'b0;
 assign stat_rq_len_err = 1'b0;
+assign stat_qp_failed = 1'b0;
+assign qp_err = '0;
 
 `endif
 

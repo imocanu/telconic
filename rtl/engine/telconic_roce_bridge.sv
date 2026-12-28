@@ -14,6 +14,7 @@
  *   - All memory is host memory (strm = STRM_HOST, host = 1).
  *   - Work requests are split into packets by telconic_roce_req_split.
  *   - The stack has no receive queue; telconic_roce_rq adds it.
+ *   - telconic_roce_flow (in the stack) keeps the error state of the QPs.
  *   - The HLS core is built for IPv4.
  */
 
@@ -78,6 +79,8 @@ module telconic_roce_bridge
     input  wire logic [31:0]          local_ip,
     input  wire logic [127:0]         local_ip6,
     input  wire logic                 ipv6_en,
+    input  telconic_pkg::retry_cfg_t  retry_cfg,
+    output wire logic [2**telconic_pkg::CORE_QP_W-1:0] qp_err,
     output wire logic [31:0]          stat_ibv_rx,
     output wire logic [31:0]          stat_ibv_tx,
     output wire logic [31:0]          stat_crc_drop,
@@ -86,7 +89,8 @@ module telconic_roce_bridge
     output wire logic                 stat_rq_post_refused,
     output wire logic                 stat_rq_no_buf,
     output wire logic                 stat_rx_unsupported,
-    output wire logic                 stat_rq_len_err
+    output wire logic                 stat_rq_len_err,
+    output wire logic                 stat_qp_failed
 );
 
 wire nresetn = !rst;
@@ -156,6 +160,7 @@ rq_inst (
     .qp_ctx(s_qp_ctx),
     .qp_ctx_valid(s_qp_ctx_valid),
     .qp_ctx_ready(s_qp_ctx_ready),
+    .qp_err(qp_err),
     .s_rq(s_rq),
     .s_rq_valid(s_rq_valid),
     .s_rq_ready(s_rq_ready),
@@ -194,12 +199,29 @@ assign m_axis_tx.tlast  = axis_tx.tlast;
 assign m_axis_tx.tvalid = axis_tx.tvalid;
 assign axis_tx.tready = m_axis_tx.tready;
 
-// SQ payload (host -> RoCE stack)
-assign axis_sq_data.tdata  = s_axis_sq_data.tdata;
-assign axis_sq_data.tkeep  = s_axis_sq_data.tkeep;
-assign axis_sq_data.tlast  = s_axis_sq_data.tlast;
-assign axis_sq_data.tvalid = s_axis_sq_data.tvalid;
-assign s_axis_sq_data.tready = axis_sq_data.tready;
+// SQ payload (host -> gate -> RoCE stack)
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_sq_ok();
+
+wire gate_ready;
+wire sq_refused;
+
+telconic_roce_sq_gate
+sq_gate_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_pkt_refused(sq_refused),
+    .s_pkt_len(32'(sq_if.data.req_1.len)),
+    .s_pkt_valid(sq_if.valid && sq_if.ready && !is_opcode_rd_req(sq_if.data.req_1.opcode)),
+    .s_pkt_ready(gate_ready),
+    .s_axis(s_axis_sq_data),
+    .m_axis(axis_sq_ok)
+);
+
+assign axis_sq_data.tdata  = axis_sq_ok.tdata;
+assign axis_sq_data.tkeep  = axis_sq_ok.tkeep;
+assign axis_sq_data.tlast  = axis_sq_ok.tlast;
+assign axis_sq_data.tvalid = axis_sq_ok.tvalid;
+assign axis_sq_ok.tready = axis_sq_data.tready;
 
 // READ response payload (host -> RoCE stack)
 assign axis_rd_rsp.tdata  = s_axis_rd_rsp.tdata;
@@ -240,9 +262,14 @@ assign s_axis_rt_rd.tready = axis_mem_rd.tready;
 // Control
 // ---------------------------------------------------------------------------
 
-assign qp_ctx_if.valid = s_qp_ctx_valid;
+// One QP context at a time: the core reports when it is in place (ctx_busy). With
+// this address the core only changes the r_key, and reports nothing.
+wire ctx_busy;
+wire ctx_rkey_only = s_qp_ctx.vaddr == 48'hDEADBEEF;
+
+assign qp_ctx_if.valid = s_qp_ctx_valid && !ctx_busy;
 assign qp_ctx_if.data  = rdma_qp_ctx_t'(s_qp_ctx);
-assign s_qp_ctx_ready  = qp_ctx_if.ready;
+assign s_qp_ctx_ready  = qp_ctx_if.ready && !ctx_busy;
 
 always_comb begin
     qp_conn_if.data = rdma_qp_conn_t'(s_qp_conn);
@@ -264,13 +291,17 @@ wire                   pkt_valid, pkt_ready;
 telconic_pkg::cqe_t    err_cq;
 wire                   err_cq_valid, err_cq_ready;
 
+// a request posted after a QP context must not overtake it
+wire split_sq_ready;
+assign s_sq_ready = split_sq_ready && !s_qp_ctx_valid;
+
 telconic_roce_req_split
 req_split_inst (
     .clk(clk),
     .rst(rst),
     .s_sq(s_sq),
-    .s_sq_valid(s_sq_valid),
-    .s_sq_ready(s_sq_ready),
+    .s_sq_valid(s_sq_valid && !s_qp_ctx_valid),
+    .s_sq_ready(split_sq_ready),
     .m_sq(pkt),
     .m_sq_valid(pkt_valid),
     .m_sq_ready(pkt_ready),
@@ -299,7 +330,8 @@ always_comb begin
     sq_if.data.req_2.vaddr  = VADDR_BITS'(pkt.local_addr);
 end
 
-assign sq_if.valid = pkt_valid;
+// gate_ready only falls when a packet is taken, so valid is never taken back
+assign sq_if.valid = pkt_valid && gate_ready;
 assign pkt_ready   = sq_if.ready;
 
 // Completion -> CQE (the stack only delivers the last one of a signaled
@@ -313,6 +345,8 @@ always_comb begin
         m_cq = '0;
         m_cq.opcode = 5'(ack_if.data.opcode);
         m_cq.qpn    = 16'({ack_if.data.vfid, ack_if.data.pid});
+        m_cq.status = 8'(ack_if.data.rsrvd);
+        m_cq.error  = ack_if.data.rsrvd != 0;
         m_cq.last   = 1'b1;
     end else begin
         m_cq = err_cq;
@@ -339,7 +373,8 @@ assign stack_wr_req.addr  = 64'(wr_req_if.data.vaddr);
 assign stack_wr_req.len   = 32'(wr_req_if.data.len);
 assign stack_wr_req.qpn   = 16'({wr_req_if.data.vfid, wr_req_if.data.pid});
 assign stack_wr_req.last  = wr_req_if.data.last;
-assign stack_wr_req.no_buf = 1'b0;
+// READ data that no request waits for any more (see rx_exh_fsm in the core)
+assign stack_wr_req.no_buf = is_opcode_rd_resp(wr_req_if.data.opcode) && !wr_req_if.data.host;
 assign stack_wr_req.dma = 1'b0;
 assign stack_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
 
@@ -404,6 +439,14 @@ roce_stack_inst (
 
     .s_rdma_sq(sq_if),
     .m_rdma_ack(ack_if),
+
+    .s_ctx_start(s_qp_ctx_valid && s_qp_ctx_ready && !ctx_rkey_only),
+    .s_ctx_qpn(s_qp_ctx.qp_num[7:0]),
+    .ctx_busy(ctx_busy),
+    .qp_err(qp_err),
+    .qp_failed(stat_qp_failed),
+    .rdma_sq_refused(sq_refused),
+    .retry_cfg(retry_cfg),
 
     .m_rdma_rd_req(rd_req_if),
     .m_rdma_wr_req(wr_req_if),

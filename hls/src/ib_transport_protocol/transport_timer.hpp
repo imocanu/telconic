@@ -37,28 +37,6 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 using namespace hls;
 
-#ifndef __SYNTHESIS__
-static const ap_uint<32> TIME_10us		= 5;
-static const ap_uint<32> TIME_50us		= 5;
-static const ap_uint<32> TIME_100us		= 5;
-static const ap_uint<32> TIME_250us		= 10;
-static const ap_uint<32> TIME_500us		= 10;
-static const ap_uint<32> TIME_1ms		= 10;
-static const ap_uint<32> TIME_5ms		= 10;
-static const ap_uint<32> TIME_12ms		= 10;
-static const ap_uint<32> TIME_64ms		= 10;
-#else
-static const ap_uint<32> TIME_10us		= (10.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_50us		= (50.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_100us		= (100.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_250us		= (250.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_500us		= (500.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_1ms		= (1000.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_5ms		= (5000.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_12ms		= (12000.0/0.0064/MAX_QPS) + 1;
-static const ap_uint<32> TIME_64ms		= (64000.0/0.0064/MAX_QPS) + 1;
-#endif
-
 struct event;
 struct retransmission;
 
@@ -86,14 +64,25 @@ struct rxTimerUpdate
  * Timer is stopped when there are no more outstanding requests
  * Maintain a 3-bit retry counter, decrement on timeout, clear on new ACK
  */
+// telconic: number of attempts and timeouts come from outside, retryCfg:
+// [3:0] attempts, [15:4] timeout of the first three, [31:16] of the later ones, in
+// walks through the table (MAX_QPS cycles). After the last attempt the
+// retransmitter is told to give up the QP. A new QP context (qpi2timer_reset)
+// resets the entry and is passed on, in order with the timeouts.
 template <int INSTID = 0>
 void transport_timer(	
     stream<rxTimerUpdate>&	rxClearTimer_req,
 	stream<ap_uint<24> >&	txSetTimer_req,
-	stream<retransmission>&	timer2retrans_req
+	stream<retransmission>&	qpi2timer_reset,
+	stream<retransmission>&	timer2retrans_req,
+	ap_uint<32>				retryCfg
 ) {
 #pragma HLS PIPELINE II=1
 #pragma HLS INLINE off
+
+	ap_uint<4> retryCnt = retryCfg(3, 0);
+	ap_uint<32> timeFirst = retryCfg(15, 4);
+	ap_uint<32> timeLater = retryCfg(31, 16);
 
 	static transportTimerEntry transportTimerTable[MAX_QPS];
 #if defined( __VITIS_HLS__)
@@ -115,14 +104,26 @@ void transport_timer(
 	ap_uint<24> setQP;
 	transportTimerEntry entry;
 	ap_uint<1> operationSwitch = 0;
+	retransmission reset;
 
 
-	if (!rxClearTimer_req.empty())
+	// timer2retrans_req has room for every QP, so this process never waits for the
+	// retransmitter (which can wait for this process, through the transmit path)
+	if (!qpi2timer_reset.empty())
+	{
+		qpi2timer_reset.read(reset);
+		entry.time = 0;
+		entry.retries = 0;
+		entry.active = false;
+		transportTimerTable[reset.qpn] = entry;
+		timer2retrans_req.write(reset);
+	}
+	else if (!rxClearTimer_req.empty())
 	{
 		rxClearTimer_req.read(tt_update);
 		if (!tt_update.stop)
 		{
-			transportTimerTable[tt_update.qpn].time = TIME_1ms;
+			transportTimerTable[tt_update.qpn].time = timeFirst;
 		}
 		else
 		{
@@ -142,17 +143,11 @@ void transport_timer(
 		entry = transportTimerTable[setQP];
         if (!entry.active)
         {
-            if(entry.retries < RETRANS_S1) {
-                entry.time = TIME_1ms;
-            }
-            else if(entry.retries < RETRANS_S2) {
-                entry.time = TIME_5ms;
-            }
-            else if(entry.retries < RETRANS_S3) {
-                entry.time = TIME_12ms;
+            if (entry.retries < RETRANS_S1) {
+                entry.time = timeFirst;
             }
             else {
-                entry.time = TIME_64ms;
+                entry.time = timeLater;
             }
         }
         entry.active = true;
@@ -177,16 +172,19 @@ void transport_timer(
             {
                 entry.time--;
             }
-            else if (!timer2retrans_req.full())
+            else
             {
                 entry.time = 0;
                 entry.active = false;
 
-                if (entry.retries < RETRANS_RETRY_CNT)
+                if (entry.retries < retryCnt)
                 {
                     entry.retries++;
-                    //TODO shut QP down if too many retries
                     timer2retrans_req.write(retransmission(checkQP));
+                }
+                else
+                {
+                    timer2retrans_req.write(retransmission(checkQP, RT_FAIL, QP_ST_RETRY));
                 }
             }
         }

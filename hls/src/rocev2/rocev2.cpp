@@ -59,7 +59,8 @@ void rocev2(
 	ap_uint<32>& regInvalidPsnDropCount,
     ap_uint<32>& regRetransCount,
 	ap_uint<32>& regIbvCountRx,
-    ap_uint<32>& regIbvCountTx
+    ap_uint<32>& regIbvCountTx,
+	ap_uint<32> retryCfg
 ) {
 #pragma HLS INLINE
 
@@ -167,7 +168,8 @@ void rocev2(
 		regInvalidPsnDropCount,
         regRetransCount,
 		regIbvCountRx,
-        regIbvCountTx
+        regIbvCountTx,
+		retryCfg
 	);
     
 }
@@ -202,7 +204,8 @@ void rocev2_top(
 	ap_uint<32>& regInvalidPsnDropCount,
     ap_uint<32>& regRetransCount,
 	ap_uint<32>& regIbvCountRx,
-    ap_uint<32>& regIbvCountTx
+    ap_uint<32>& regIbvCountTx,
+	ap_uint<32> retryCfg
 ) {
 	#pragma HLS DATAFLOW disable_start_propagation
 	#pragma HLS INTERFACE ap_ctrl_none port=return
@@ -234,6 +237,7 @@ void rocev2_top(
 	#pragma HLS aggregate  variable=s_axis_qp_conn_interface compact=bit
 
 	#pragma HLS INTERFACE ap_none register port=local_ip_address
+	#pragma HLS INTERFACE ap_none register port=retryCfg
 
 	//DEBUG
 #ifdef DBG_IBV
@@ -288,7 +292,8 @@ void rocev2_top(
 		regInvalidPsnDropCount,
         regRetransCount,
 		regIbvCountRx,
-        regIbvCountTx
+        regIbvCountTx,
+		retryCfg
 	);
 	
 #else
@@ -321,7 +326,8 @@ void rocev2_top(
 	ap_uint<32>& regInvalidPsnDropCount,
     ap_uint<32>& regRetransCount,
 	ap_uint<32>& regIbvCountRx,
-    ap_uint<32>& regIbvCountTx
+    ap_uint<32>& regIbvCountTx,
+	ap_uint<32> retryCfg
 ) {
 	#pragma HLS DATAFLOW disable_start_propagation
 	#pragma HLS INTERFACE ap_ctrl_none port=return
@@ -353,6 +359,7 @@ void rocev2_top(
 	#pragma HLS DATA_PACK variable=s_axis_qp_conn_interface
 
 	#pragma HLS INTERFACE ap_none register port=local_ip_address
+	#pragma HLS INTERFACE ap_none register port=retryCfg
 
 	//DEBUG
 #ifdef DBG_IBV
@@ -391,7 +398,8 @@ void rocev2_top(
 		regInvalidPsnDropCount,
         regRetransCount,
 		regIbvCountRx,
-        regIbvCountTx
+        regIbvCountTx,
+	retryCfg
 );
 #endif
 

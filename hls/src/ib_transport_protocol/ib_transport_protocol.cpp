@@ -321,7 +321,14 @@ void rx_ibh_fsm(
                 m_axis_dbg.write(psnPkg(meta.op_code, meta.psn, qpState.epsn, 0));
             #endif
 
-			if (qpState.epsn == meta.psn || meta.op_code == RC_ACK)
+			// telconic: a response must belong to a request that is not finished.
+			// Before, any late or repeated ACK finished the oldest request of the
+			// QP, or stopped the receive path if there was none.
+			ap_uint<24> outstanding = qpState.max_forward + 1 - qpState.epsn;
+			ap_uint<24> distance = meta.psn - qpState.epsn;
+			bool inWindow = isResponse ? (distance < outstanding && (distance == 0 || meta.op_code == RC_ACK)) : (distance == 0);
+
+			if (inWindow)
 			{
 
 				// Forwarding
@@ -336,8 +343,7 @@ void rx_ibh_fsm(
 
 				// Update psn
 				//TODO for last param we need vaddr here!
-				if (!emeta.isNak && (meta.op_code != RC_ACK || ((qpState.epsn <= meta.psn && meta.psn <= qpState.max_forward)
-					|| ((qpState.epsn <= meta.psn || meta.psn <= qpState.max_forward) && qpState.max_forward < qpState.epsn))))
+				if (!emeta.isNak)
 				{
 					// if the next req is invalid, trigger NAK
 					stateTable_upd_req.write(rxStateReq(meta.dest_qp, meta.psn+emeta.numPkg, isResponse));
@@ -360,7 +366,9 @@ void rx_ibh_fsm(
 				// Check if no oustanding requests -> stop timer
 				if (isResponse && meta.op_code != RC_RDMA_READ_RESP_MIDDLE)
 				{
-					rxClearTimer_req.write(rxTimerUpdate(meta.dest_qp, meta.psn == qpState.max_forward));
+					// telconic: never stop it, a READ can still be missing. It
+					// stops by itself when there is nothing to send again.
+					rxClearTimer_req.write(rxTimerUpdate(meta.dest_qp, false));
 #ifndef __SYNTHESIS__
 					if (meta.psn  == qpState.max_forward)
 					{
@@ -509,7 +517,6 @@ void rx_exh_fsm(
 	stream<ExHeader<WIDTH> >& headerInput,
 	stream<memCmd>& memoryWriteCmd,
 	stream<readRequest>& readRequestFifo,
-	stream<ackMeta>& m_axis_rx_ack_meta, 
 	stream<rxMsnReq>& rxExh2msnTable_upd_req,
 	//stream<mqPopReq>& rx_readReqAddr_pop_req,
 	stream<ackEvent>& rx_exhEventMetaFifo,
@@ -550,7 +557,7 @@ void rx_exh_fsm(
 			}*/
 #endif
 			// The retransmitter sends no init for a NAK (rx_ibh_fsm skips the update)
-			if ((meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_FIRST || meta.op_code == RC_ACK) && !exHeader.getAckHeader().isNAK())
+			if ((meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_FIRST) && !exHeader.getAckHeader().isNAK())
 			{
 				consumeReadInit = true;
 				//rx_readReqAddr_pop_req.write(mqPopReq(meta.dest_qp));
@@ -702,12 +709,8 @@ void rx_exh_fsm(
 			// [BTH][AETH][PayLd]
 			//AETH for first and last
 			AckExHeader<WIDTH> ackHeader = exHeader.getAckHeader();
-			if(meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_LAST)
-			{
-				m_axis_rx_ack_meta.write(ackMeta(meta.op_code, meta.dest_qp(15,0), readReqInit.host,
-                    readReqInit.laddr(51,48), readReqInit.laddr(53,52),
-                    readReqInit.lst));
-			}
+			// telconic: the retransmitter reports finished requests. For data
+			// without a READ (any more) the host flag is 0: it is discarded.
 
 			if (ackHeader.isNAK())
 			{
@@ -726,21 +729,21 @@ void rx_exh_fsm(
 			
 			if (meta.op_code == RC_RDMA_READ_RESP_FIRST) 
 			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, readReqInit.laddr, payLoadLength, PKG_NR, PKG_HOST, 0));
+				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
 				//TODO maybe not the best way to store the vaddr in the msnTable
-				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, readReqInit.laddr+payLoadLength, payLoadLength, readReqInit.lst));
+				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, readReqInit.laddr+payLoadLength, readReqInit.valid ? payLoadLength : ap_uint<32>(0), readReqInit.lst));
                 std::cout << "[RX EXH FSM " << INSTID << "]: read resp first: " << std::hex << readReqInit.laddr << ", last: " << readReqInit.lst << std::endl;
 			}
 			if (meta.op_code == RC_RDMA_READ_RESP_ONLY) 
 			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, readReqInit.lst, readReqInit.laddr, payLoadLength, PKG_NR, PKG_HOST, 0));
+				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, readReqInit.lst, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
 				//TODO maybe not the best way to store the vaddr in the msnTable
 				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, readReqInit.laddr+payLoadLength, payLoadLength, readReqInit.lst));
                 std::cout << "[RX EXH FSM " << INSTID << "]: read resp only: " << std::hex <<  readReqInit.laddr << ", last: " << readReqInit.lst << std::endl;
 			}
 			if (meta.op_code == RC_RDMA_READ_RESP_LAST) 
 			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, dmaMeta.lst, dmaMeta.vaddr, payLoadLength, PKG_NR, PKG_HOST, 0));
+				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, dmaMeta.lst, dmaMeta.vaddr, payLoadLength, PKG_NR, dmaMeta.dma_length != 0, 0));
                 std::cout << "[RX EXH FSM " << INSTID << "]: read resp last: " << std::hex << dmaMeta.vaddr << ", last: " << dmaMeta.lst << std::endl;
 			}
 			
@@ -752,10 +755,10 @@ void rx_exh_fsm(
 			// [BTH][PayLd]
 			payLoadLength = udpLength - (8 + 12 + 4); //UDP, BTH, CRC
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_NONE, meta.dest_qp));
-			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, dmaMeta.vaddr, payLoadLength, PKG_NR, PKG_HOST, 0));
+			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, dmaMeta.vaddr, payLoadLength, PKG_NR, dmaMeta.dma_length != 0, 0));
             std::cout << "[RX EXH FSM " << INSTID << "]: read resp middle: " << std::hex << dmaMeta.vaddr << std::endl;
 
-			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, dmaMeta.vaddr+payLoadLength, payLoadLength, dmaMeta.lst));
+			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, dmaMeta.vaddr+payLoadLength, dmaMeta.dma_length, dmaMeta.lst));
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			pe_fsmState = META;
 			break;
@@ -764,21 +767,22 @@ void rx_exh_fsm(
 			// [BTH][AETH]
 			AckExHeader<WIDTH> ackHeader = exHeader.getAckHeader();
 
-			// A NAK completes nothing
-			if (!ackHeader.isNAK())
-			{
-				m_axis_rx_ack_meta.write(ackMeta(meta.op_code, meta.dest_qp(19,0), readReqInit.host,
-					readReqInit.laddr(51,48), readReqInit.laddr(53,52),
-					readReqInit.lst));
-			}
-
 			std::cout << "[RX EXH FSM " << INSTID << "]: syndrome: " << std::hex << ackHeader.getSyndrome() << std::endl;
 #ifdef RETRANS_EN
 			if (ackHeader.isNAK())
 			{
 				//Trigger retransmit
 				std::cout << "[RX EXH FSM " << INSTID << "]: receive NAK" << std::endl;
-				rx2retrans_req.write(retransmission(meta.dest_qp, meta.psn));
+				// telconic: code 0 is a PSN error. The others mean that the
+				// request cannot be done, so sending it again never ends.
+				if (ackHeader.getSyndrome()(4,0) == 0)
+				{
+					rx2retrans_req.write(retransmission(meta.dest_qp, meta.psn));
+				}
+				else
+				{
+					rx2retrans_req.write(retransmission(meta.dest_qp, RT_FAIL, QP_ST_REMOTE));
+				}
 			}
 			/*else if (readReqMeta.oldest_outstanding_readreq < meta.psn && readReqMeta.valid)
 			{
@@ -2139,7 +2143,8 @@ void qp_interface(
 	stream<qpContext>& 			contextIn,
 	stream<stateTableEntry>&	stateTable2qpi_rsp,
 	stream<ifStateReq>&			qpi2stateTable_upd_req,
-	stream<ifMsnReq>&			if2msnTable_init
+	stream<ifMsnReq>&			if2msnTable_init,
+	stream<retransmission>&		qpi2timer_reset
 ) {
 #pragma HLS inline off
 #pragma HLS pipeline II=1
@@ -2169,13 +2174,19 @@ void qp_interface(
 			if(context.virtual_address == 0xDEADBEEF) {
 				// Update of the rkey: Just call the if2msnTable_init
 				if2msnTable_init.write(ifMsnReq(context.qp_num, context.r_key));
+			} else if (context.newState == SQ_ERROR || context.newState == ERROR) {
+				// telconic: stop the QP
+				qpi2timer_reset.write(retransmission(context.qp_num, RT_RESET, QP_ST_FLUSH));
 			} else if (context.virtual_address == 0xFEEDBEEF) {
 				// Update of the remote PSN only: Special call to the qpi2stateTable_upd_req
 				qpi2stateTable_upd_req.write(ifStateReq(context.qp_num, context.remote_psn, true));
+				qpi2timer_reset.write(retransmission(context.qp_num, RT_RESET, QP_ST_OK));
 			} else {
 				// Default case: Call both, conventional call 
 				qpi2stateTable_upd_req.write(ifStateReq(context.qp_num, context.newState, context.remote_psn, context.local_psn));
 				if2msnTable_init.write(ifMsnReq(context.qp_num, context.r_key)); //TODO store virtual address somewhere??
+				// telconic: requests of the old connection are over
+				qpi2timer_reset.write(retransmission(context.qp_num, RT_RESET, QP_ST_OK));
 			}
 
 			// qpi2stateTable_upd_req.write(ifStateReq(context.qp_num, context.newState, context.remote_psn, context.local_psn));
@@ -2270,7 +2281,8 @@ void ib_transport_protocol(
 	ap_uint<32>& regInvalidPsnDropCount,
     ap_uint<32>& regRetransCount,
 	ap_uint<32>& regIbvCountRx,
-    ap_uint<32>& regIbvCountTx
+    ap_uint<32>& regIbvCountTx,
+	ap_uint<32> retryCfg
 ) {
 #pragma HLS INLINE
 
@@ -2519,6 +2531,8 @@ void ib_transport_protocol(
     static stream<retransRdInit> retrans2rx_init("retrans2rx_init");
 	static stream<retransmission> rx2retrans_req("rx2retrans_req");
 	static stream<retransmission> timer2retrans_req("timer2retrans_req");
+	static stream<retransmission> qpi2timer_reset("qpi2timer_reset");
+	#pragma HLS STREAM depth=2 variable=qpi2timer_reset
 	static stream<retransMeta> tx2retrans_insertMeta("tx2retrans_insertMeta");
 	static stream<retransAddrLen> tx2retrans_insertAddrLen("tx2retrans_insertAddrLen");
 	static stream<retransEntry>	tx2retrans_insertRequest("tx2retrans_insertRequest");
@@ -2528,7 +2542,8 @@ void ib_transport_protocol(
 	#pragma HLS STREAM depth=2 variable=rx2retrans_upd
     #pragma HLS STREAM depth=16 variable=retrans2rx_init
 	#pragma HLS STREAM depth=2 variable=rx2retrans_req
-	#pragma HLS STREAM depth=2 variable=timer2retrans_req
+	// telconic: at most one timeout per QP and one reset, see transport_timer
+	#pragma HLS STREAM depth=512 variable=timer2retrans_req
 	#pragma HLS STREAM depth=2 variable=tx2retrans_insertMeta
 	#pragma HLS STREAM depth=8 variable=tx2retrans_insertAddrLen
 	#pragma HLS STREAM depth=2 variable=tx2retrans_insertRequest
@@ -2540,7 +2555,7 @@ void ib_transport_protocol(
 	#pragma HLS STREAM depth=2 variable=tx_dstQpFifo
 
 	// Interface
-	qp_interface<INSTID>(s_axis_qp_interface, stateTable2qpi_rsp, qpi2stateTable_upd_req, if2msnTable_init);
+	qp_interface<INSTID>(s_axis_qp_interface, stateTable2qpi_rsp, qpi2stateTable_upd_req, if2msnTable_init, qpi2timer_reset);
 
 
 	// ------------------------------------------------------------------------------------------------
@@ -2632,7 +2647,6 @@ void ib_transport_protocol(
 		//rx_ibhDrop2exhFifo,
 		m_axis_mem_write_cmd,
 		rx_readRequestFifo,
-		m_axis_rx_ack_meta,
 		rxExh2msnTable_upd_req,
 		//rx_readReqAddr_pop_req,
 		rx_exhEventMetaFifo,
@@ -2814,7 +2828,9 @@ void ib_transport_protocol(
 	transport_timer<INSTID>(
 		rxClearTimer_req,
 		txSetTimer_req,
-		timer2retrans_req
+		qpi2timer_reset,
+		timer2retrans_req,
+		retryCfg
 	);
 
 	retransmitter<INSTID>(	
@@ -2823,7 +2839,8 @@ void ib_transport_protocol(
 		rx2retrans_req,
 		timer2retrans_req,
 		tx2retrans_insertRequest,
-		retransmitter2exh_eventFifo
+		retransmitter2exh_eventFifo,
+		m_axis_rx_ack_meta
 	);
 #endif
 
@@ -2850,7 +2867,8 @@ template void ib_transport_protocol<DATA_WIDTH, ninst>(		   	\
 	ap_uint<32>& regInvalidPsnDropCount,		                \
     ap_uint<32>& regRetransCount,		                        \
 	ap_uint<32>& regIbvCountRx,		                       	    \
-    ap_uint<32>& regIbvCountTx		                       	    \
+    ap_uint<32>& regIbvCountTx,		                       	    \
+	ap_uint<32> retryCfg		                       	    \
 );
 #else
 #define ib_transport_protocol_spec_decla(ninst)                 \
@@ -2870,7 +2888,8 @@ template void ib_transport_protocol<DATA_WIDTH, ninst>(		   	\
 	ap_uint<32>& regInvalidPsnDropCount,		                \
     ap_uint<32>& regRetransCount,		                        \
 	ap_uint<32>& regIbvCountRx,		                       	    \
-    ap_uint<32>& regIbvCountTx		                       	    \
+    ap_uint<32>& regIbvCountTx,		                       	    \
+	ap_uint<32> retryCfg		                       	    \
 );
 #endif
 
