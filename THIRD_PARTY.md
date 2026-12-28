@@ -31,7 +31,7 @@ talks to the hardware through registers and memory.
 | Coyote interfaces (`AXI4S`, `metaIntf`, ...) | `telconic_roce_axi4s`, `telconic_roce_metaintf`, ... |
 | Coyote package `lynxTypes` (template) | `telconic_roce_pkg` (rendered with fixed values) |
 | Xilinx `axis_data_fifo_*` IP | `telconic_roce_axis_fifo` (new, telconic) |
-| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`, the sources are unchanged) |
+| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`; the sources are unchanged except for one condition in `ib_transport_protocol.cpp`, marked `telconic:`) |
 
 ## Not included
 
@@ -73,7 +73,7 @@ talks to the hardware through registers and memory.
 | rtl/engine/roce/telconic_roce_assert_macros.svh | Coyote/hw/hdl/pkg/assert_macros.svh |
 | rtl/engine/roce/telconic_roce_pkg.sv | Coyote/hw/templates/common/lynx_pkg_tmplt.txt (rendered) |
 | rtl/engine/roce/telconic_roce_stack.sv | Coyote/hw/hdl/network/rdma/roce_stack.sv (modified) |
-| rtl/engine/roce/telconic_roce_flow.sv | Coyote/hw/hdl/network/rdma/rdma_flow.sv |
+| rtl/engine/roce/telconic_roce_flow.sv | Coyote/hw/hdl/network/rdma/rdma_flow.sv (modified) |
 | rtl/engine/roce/telconic_roce_mux_retrans.sv | Coyote/hw/hdl/network/rdma/rdma_mux_retrans.sv |
 | rtl/engine/roce/telconic_roce_ack_gap_enforcer.sv | Coyote/hw/hdl/network/rdma/ack_gap_enforcer.sv |
 | rtl/engine/roce/telconic_roce_sp_ram_nc.sv | Coyote/hw/hdl/common/ram/sp_ram_nc.sv (modified) |

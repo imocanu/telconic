@@ -13,8 +13,7 @@
  *     32 bits of remote_ip_address are byte-swapped here.
  *   - All memory is host memory (strm = STRM_HOST, host = 1).
  *   - Work requests are split into packets by telconic_roce_req_split.
- *   - The stack has no receive queue: incoming SEND data has no host buffer and
- *     is marked no_buf, so it is discarded and counted.
+ *   - The stack has no receive queue; telconic_roce_rq adds it.
  *   - The HLS core is built for IPv4.
  */
 
@@ -45,6 +44,10 @@ module telconic_roce_bridge
     input  telconic_pkg::sq_wqe_t     s_sq,
     input  wire logic                 s_sq_valid,
     output wire logic                 s_sq_ready,
+
+    input  telconic_pkg::rq_wqe_t     s_rq,
+    input  wire logic                 s_rq_valid,
+    output wire logic                 s_rq_ready,
 
     output telconic_pkg::cqe_t        m_cq,
     output wire logic                 m_cq_valid,
@@ -79,7 +82,11 @@ module telconic_roce_bridge
     output wire logic [31:0]          stat_ibv_tx,
     output wire logic [31:0]          stat_crc_drop,
     output wire logic [31:0]          stat_psn_drop,
-    output wire logic [31:0]          stat_retrans
+    output wire logic [31:0]          stat_retrans,
+    output wire logic                 stat_rq_post_refused,
+    output wire logic                 stat_rq_no_buf,
+    output wire logic                 stat_rx_unsupported,
+    output wire logic                 stat_rq_len_err
 );
 
 wire nresetn = !rst;
@@ -126,16 +133,48 @@ telconic_roce_metaintf #(.STYPE(logic[MEM_STS_BITS-1:0])) mem_wr_sts_if (.aclk(c
 // Streams
 // ---------------------------------------------------------------------------
 
-// network RX (telconic -> ICRC check -> RoCE stack)
-telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_ok();
+// network RX (telconic -> ICRC check -> receive queue check -> RoCE stack)
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_crc(), axis_rx_ok();
 
 telconic_roce_icrc_check
 icrc_check_inst (
     .clk(clk),
     .rst(rst),
     .s_axis(s_axis_rx),
-    .m_axis(axis_rx_ok),
+    .m_axis(axis_rx_crc),
     .drop_cnt(stat_crc_drop)
+);
+
+telconic_pkg::mem_req_t stack_wr_req;
+telconic_pkg::cqe_t     rq_cq;
+wire                    rq_cq_valid, rq_cq_ready;
+
+telconic_roce_rq
+rq_inst (
+    .clk(clk),
+    .rst(rst),
+    .qp_ctx(s_qp_ctx),
+    .qp_ctx_valid(s_qp_ctx_valid),
+    .qp_ctx_ready(s_qp_ctx_ready),
+    .s_rq(s_rq),
+    .s_rq_valid(s_rq_valid),
+    .s_rq_ready(s_rq_ready),
+    .s_axis_rx(axis_rx_crc),
+    .m_axis_rx(axis_rx_ok),
+    .s_wr_req(stack_wr_req),
+    .s_wr_req_opcode(5'(wr_req_if.data.opcode)),
+    .s_wr_req_valid(wr_req_if.valid),
+    .s_wr_req_ready(wr_req_if.ready),
+    .m_wr_req(m_wr_req),
+    .m_wr_req_valid(m_wr_req_valid),
+    .m_wr_req_ready(m_wr_req_ready),
+    .m_cq(rq_cq),
+    .m_cq_valid(rq_cq_valid),
+    .m_cq_ready(rq_cq_ready),
+    .stat_post_refused(stat_rq_post_refused),
+    .stat_no_buf(stat_rq_no_buf),
+    .stat_unsupported(stat_rx_unsupported),
+    .stat_len_err(stat_rq_len_err)
 );
 
 assign axis_rx.tdata  = axis_rx_ok.tdata;
@@ -264,9 +303,13 @@ assign sq_if.valid = pkt_valid;
 assign pkt_ready   = sq_if.ready;
 
 // Completion -> CQE (the stack only delivers the last one of a signaled
-// request); requests that were not executed complete between the ACKs
+// request); requests that were not executed complete between the ACKs.
+// Received messages go first: telconic_cq_fence may hold back a READ until the
+// engine's next write request, which must not wait for the queue in rq_inst.
 always_comb begin
-    if (ack_if.valid) begin
+    if (rq_cq_valid) begin
+        m_cq = rq_cq;
+    end else if (ack_if.valid) begin
         m_cq = '0;
         m_cq.opcode = 5'(ack_if.data.opcode);
         m_cq.qpn    = 16'({ack_if.data.vfid, ack_if.data.pid});
@@ -276,9 +319,10 @@ always_comb begin
     end
 end
 
-assign m_cq_valid   = ack_if.valid || err_cq_valid;
-assign ack_if.ready = m_cq_ready;
-assign err_cq_ready = m_cq_ready && !ack_if.valid;
+assign m_cq_valid   = rq_cq_valid || ack_if.valid || err_cq_valid;
+assign rq_cq_ready  = m_cq_ready;
+assign ack_if.ready = m_cq_ready && !rq_cq_valid;
+assign err_cq_ready = m_cq_ready && !rq_cq_valid && !ack_if.valid;
 
 // memory requests
 assign m_rd_req.addr  = 64'(rd_req_if.data.vaddr);
@@ -286,18 +330,18 @@ assign m_rd_req.len   = 32'(rd_req_if.data.len);
 assign m_rd_req.qpn   = 16'({rd_req_if.data.vfid, rd_req_if.data.pid});
 assign m_rd_req.last  = rd_req_if.data.last;
 assign m_rd_req.no_buf = 1'b0;
+assign m_rd_req.dma = 1'b0;
 assign m_rd_req.rd_done = 1'b0;
 assign m_rd_req_valid = rd_req_if.valid;
 assign rd_req_if.ready = m_rd_req_ready;
 
-assign m_wr_req.addr  = 64'(wr_req_if.data.vaddr);
-assign m_wr_req.len   = 32'(wr_req_if.data.len);
-assign m_wr_req.qpn   = 16'({wr_req_if.data.vfid, wr_req_if.data.pid});
-assign m_wr_req.last  = wr_req_if.data.last;
-assign m_wr_req.no_buf = is_opcode_send(wr_req_if.data.opcode);
-assign m_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
-assign m_wr_req_valid = wr_req_if.valid;
-assign wr_req_if.ready = m_wr_req_ready;
+assign stack_wr_req.addr  = 64'(wr_req_if.data.vaddr);
+assign stack_wr_req.len   = 32'(wr_req_if.data.len);
+assign stack_wr_req.qpn   = 16'({wr_req_if.data.vfid, wr_req_if.data.pid});
+assign stack_wr_req.last  = wr_req_if.data.last;
+assign stack_wr_req.no_buf = 1'b0;
+assign stack_wr_req.dma = 1'b0;
+assign stack_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
 
 assign m_rt_rd_cmd.addr = mem_rd_cmd_if.data[0 +: 64];
 assign m_rt_rd_cmd.len  = mem_rd_cmd_if.data[64 +: 32];

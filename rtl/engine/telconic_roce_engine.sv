@@ -11,6 +11,7 @@
  *   - received RoCE packets are dropped and counted
  *   - QP context and connection writes are accepted and ignored
  *   - every signaled SQ request completes with error = 1
+ *   - receive buffers are refused
  *   - SQ payload streams are drained
  *   - no packets are transmitted and no memory requests are made
  *
@@ -46,6 +47,10 @@ module telconic_roce_engine
     input  telconic_pkg::sq_wqe_t     s_sq,
     input  wire logic                 s_sq_valid,
     output wire logic                 s_sq_ready,
+
+    input  telconic_pkg::rq_wqe_t     s_rq,
+    input  wire logic                 s_rq_valid,
+    output wire logic                 s_rq_ready,
 
     output telconic_pkg::cqe_t        m_cq,
     output wire logic                 m_cq_valid,
@@ -90,7 +95,11 @@ module telconic_roce_engine
     output wire logic [31:0]          stat_ibv_tx,
     output wire logic [31:0]          stat_crc_drop,
     output wire logic [31:0]          stat_psn_drop,
-    output wire logic [31:0]          stat_retrans
+    output wire logic [31:0]          stat_retrans,
+    output wire logic                 stat_rq_post_refused,
+    output wire logic                 stat_rq_no_buf,
+    output wire logic                 stat_rx_unsupported,
+    output wire logic                 stat_rq_len_err
 );
 
 `ifdef TELCONIC_ROCE_HLS
@@ -112,6 +121,9 @@ bridge_inst (
     .s_sq(s_sq),
     .s_sq_valid(s_sq_valid),
     .s_sq_ready(s_sq_ready),
+    .s_rq(s_rq),
+    .s_rq_valid(s_rq_valid),
+    .s_rq_ready(s_rq_ready),
     .m_cq(m_cq),
     .m_cq_valid(m_cq_valid),
     .m_cq_ready(m_cq_ready),
@@ -139,7 +151,11 @@ bridge_inst (
     .stat_ibv_tx(stat_ibv_tx),
     .stat_crc_drop(stat_crc_drop),
     .stat_psn_drop(stat_psn_drop),
-    .stat_retrans(stat_retrans)
+    .stat_retrans(stat_retrans),
+    .stat_rq_post_refused(stat_rq_post_refused),
+    .stat_rq_no_buf(stat_rq_no_buf),
+    .stat_rx_unsupported(stat_rx_unsupported),
+    .stat_rq_len_err(stat_rq_len_err)
 );
 
 `else
@@ -189,10 +205,10 @@ always_ff @(posedge clk) begin
     end
 
     if (s_sq_valid && s_sq_ready && s_sq.signal) begin
+        cq_reg <= '0;
         cq_reg.opcode <= s_sq.opcode;
         cq_reg.qpn <= s_sq.qpn;
         cq_reg.error <= 1'b1;
-        cq_reg.rsvd <= '0;
         cq_reg.last <= 1'b1;
         cq_valid_reg <= 1'b1;
     end
@@ -239,6 +255,12 @@ assign stat_ibv_tx = '0;
 assign stat_crc_drop = '0;
 assign stat_psn_drop = '0;
 assign stat_retrans = '0;
+
+assign s_rq_ready = 1'b1;
+assign stat_rq_post_refused = s_rq_valid;
+assign stat_rq_no_buf = 1'b0;
+assign stat_rx_unsupported = 1'b0;
+assign stat_rq_len_err = 1'b0;
 
 `endif
 

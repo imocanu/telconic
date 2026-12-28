@@ -14,7 +14,8 @@
  * With enforce = 0 requests pass unchanged (address = DMA address), which is
  * the behavior before memory regions existed.
  *
- * A request without a host buffer (no_buf) always fails, also with enforce = 0.
+ * A request without a host buffer (no_buf) is always discarded, but is no
+ * violation. A request with a DMA address from software (dma) is not checked.
  *
  * The lowest-numbered matching region wins. A request takes three cycles:
  * register it, check the range against every region, select the region. One
@@ -122,15 +123,17 @@ end
 
 always_comb begin
     m_req = req_reg;
-    if (enforce) begin
+    if (enforce && !req_reg.dma) begin
         m_req.addr = dma_reg + (req_reg.addr - va_reg);
     end
 end
 
-assign m_req_discard = req_reg.no_buf || (enforce && !hit_reg);
+wire violation = enforce && !req_reg.dma && !hit_reg;
+
+assign m_req_discard = req_reg.no_buf || violation;
 assign m_req_valid = valid_reg;
 
-assign stat_violation = valid_reg && m_req_ready && m_req_discard;
+assign stat_violation = valid_reg && m_req_ready && violation;
 
 endmodule
 

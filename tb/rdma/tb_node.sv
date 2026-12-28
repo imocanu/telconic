@@ -274,6 +274,20 @@ task automatic post(input logic [4:0] op, input logic [15:0] qpn, input longint 
     wr(16'h021C, 0);
 endtask
 
+// buffer for one incoming SEND
+task automatic post_recv(input logic [15:0] qpn, input longint unsigned addr, input int len);
+    rq_wqe_t r;
+    logic [127:0] w;
+    logic [31:0] st;
+    r.qpn = qpn;
+    r.addr = addr;
+    r.len = len;
+    w = 128'(r);
+    do rd(16'h0020, st); while (!st[3]);
+    for (int i = 0; i < 4; i++) wr(16'h0240 + 16'(4*i), w[i*32 +: 32]);
+    wr(16'h0250, 0);
+endtask
+
 task automatic poll_cq(output cqe_t e, output bit ok, input int timeout_us = 50);
     logic [31:0] d;
     realtime t0;
@@ -285,6 +299,8 @@ task automatic poll_cq(output cqe_t e, output bit ok, input int timeout_us = 50)
         if (d != 0) begin
             rd(16'h0304, d);
             e = cqe_t'(d);
+            rd(16'h0308, d);
+            e.len = d;
             ok = 1'b1;
         end
     end

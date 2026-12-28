@@ -62,6 +62,17 @@ package telconic_pkg;
         logic [31:0] imm;          // immediate data
     } sq_wqe_t;
 
+    // Receive queues: 2**RQ_QP_W QPs with 2**RQ_DEPTH_W buffers each
+    localparam int RQ_QP_W = 4;
+    localparam int RQ_DEPTH_W = 4;
+
+    // Receive buffer for one incoming SEND (posted by software through registers)
+    typedef struct packed {
+        logic [15:0] qpn;          // local QP number
+        logic [63:0] addr;         // DMA address
+        logic [31:0] len;          // bytes
+    } rq_wqe_t;
+
     // Memory request from the engine (host read or host write)
     typedef struct packed {
         logic [63:0] addr;
@@ -69,15 +80,19 @@ package telconic_pkg;
         logic [15:0] qpn;
         logic        last;
         logic        no_buf;       // no host buffer (incoming SEND): discard the data
+        logic        dma;          // DMA address posted by software: no region check
         logic        rd_done;      // last packet of a signaled READ
     } mem_req_t;
 
-    // Completion queue entry (32 bits, read by software from the CQ FIFO)
+    // Completion queue entry, read by software from the CQ FIFO: bits [31:0] with
+    // CQ_POP, the length with CQ_LEN
     typedef struct packed {
+        logic [31:0] len;          // recv: bytes received
         logic [4:0]  opcode;       // RoCE opcode reported by the engine
         logic [15:0] qpn;
-        logic        error;        // set by the null engine; the RoCE stack reports no errors
-        logic [8:0]  rsvd;
+        logic        error;        // refused request, or message longer than its buffer
+        logic        recv;         // incoming SEND, not a request of the SQ
+        logic [7:0]  rsvd;
         logic        last;
     } cqe_t;
 

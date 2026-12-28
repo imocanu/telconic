@@ -25,6 +25,13 @@ set root   [file dirname $here]
 set rtl    $root/rtl
 set common $root/boards/common
 
+# Use every processor thread. Vivado's own default is 8; it allows at most 32,
+# and 8 for synthesis. Runs started with launch_runs get the same setting.
+if {![catch {exec nproc} threads]} {
+    set_param general.maxThreads [expr {min($threads, 32)}]
+    set_param synth.maxThreads   [expr {min($threads, 8)}]
+}
+
 set board [expr {[llength $argv] ? [lindex $argv 0] : "vcu118"}]
 set rdma  [expr {[lindex $argv 1] eq "rdma"}]
 set board_dir $root/boards/$board

@@ -18,7 +18,7 @@
 ## 🖥️ Highlights
 
 - 🖥️ **Ethernet NIC core**: PCIe DMA, PTP timestamping, Linux netdev interface
-- 🔗 **RoCEv2 RDMA in hardware**: WRITE and READ move data host-to-host without the CPU, with retransmission and ICRC check (optional RoCE core, see below)
+- 🔗 **RoCEv2 RDMA in hardware**: WRITE, READ and SEND move data host-to-host without the CPU, with retransmission and ICRC check (optional RoCE core, see below)
 - 🔀 **802.1Q VLAN**: tagged and untagged RoCE traffic, VLAN priority for PFC
 - 🌍 **IPv4**: RoCEv2 over IPv4 (the logic around the RoCE core also handles IPv6, the core does not yet)
 - 📶 **DCQCN congestion control**: CNPs (with ICRC) generated in hardware and per-QP rate pacing
@@ -71,15 +71,16 @@ vivado/project.sh --board as02mc04 --rdma --synth
 Without it, RDMA requests complete with an error. `tb/rdma/run.sh` tests two RDMA blocks
 connected back to back in the Vivado simulator, including lost and damaged packets. Limits:
 
-- WRITE and READ work. SEND can be sent, but there is no receive queue yet: data of an
-  incoming SEND is discarded and counted as a memory region violation.
+- WRITE, READ and SEND work. QPs 0 to 15 have a receive queue for 16 incoming SENDs each.
 - IPv4 only, 4096-byte path MTU, up to 4 queue pairs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - A READ that directly follows a WRITE to the same remote address may return the old data.
 - On the AS02MC04 the design uses 70% of the LUTs and meets timing, with little margin
-  (0.019 ns).
+  (0.056 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
+
+[docs/RDMA.md](docs/RDMA.md) lists the finished steps, all known limits and what comes next.
 
 ## 🐧 Linux driver
 

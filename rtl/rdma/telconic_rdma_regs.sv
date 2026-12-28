@@ -10,15 +10,19 @@
  *                             [9] IPv6, [10] VLAN, [11] DCQCN,
  *                             [15:12] log2(CC QPs), [31:16] QPs covered by the
  *                             retransmission buffer
- *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt, [9] PFC
+ *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt, [9] PFC,
+ *                             [10] receive queues, [15:12] log2(QPs with a receive
+ *                             queue), [19:16] log2(buffers per queue)
  *   0x0010  CTRL          RW  [0] RoCEv2 over IPv4 enable, [1] RoCEv2 over IPv6 enable
  *   0x0014  LOCAL_IP      RW  a.b.c.d as 0xaabbccdd
  *   0x0018  LOCAL_MAC_LO  RW  MAC bits [31:0]
  *   0x001C  LOCAL_MAC_HI  RW  MAC bits [47:32]
  *   0x0020  STATUS        RO  [0] QP ctx FIFO space, [1] QP conn FIFO space,
- *                             [2] SQ FIFO space, [8] commit overflow (sticky),
+ *                             [2] SQ FIFO space, [3] RQ FIFO space,
+ *                             [8] commit overflow (sticky), [9] receive buffer
+ *                             refused: queue full or QP without one (sticky),
  *                             [31:16] CQ entries pending
- *   0x0024  STATUS_CLR    WO  bit 8 clears the overflow flag
+ *   0x0024  STATUS_CLR    WO  bits 8 and 9 clear these flags
  *   0x0030-0x003C LOCAL_IP6[0..3] RW  IPv6 address, word k = bits [32k+31:32k]
  *                             (word 3 holds the first four address bytes)
  *   0x0040  VLAN          RW  [11:0] VID, [14:12] PCP, [16] tag TX RoCE frames,
@@ -41,8 +45,13 @@
  *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
  *   0x0200-0x0218, 0x021C  SQ[0..6], SQ_COMMIT
+ *   0x0240-0x024C, 0x0250  RQ[0..3], RQ_COMMIT: one buffer for an incoming SEND.
+ *                             Write the QP context first; it empties the queue.
  *   0x0300  CQ_COUNT      RO
- *   0x0304  CQ_POP        RO  read pops one cqe_t (0 when empty)
+ *   0x0304  CQ_POP        RO  read pops one cqe_t (0 when empty):
+ *                             [31:27] opcode, [26:11] QP, [10] error,
+ *                             [9] received message, [0] always 1
+ *   0x0308  CQ_LEN        RO  bytes received, of the entry popped last
  *
  *   0x0400 + 32*n  NEIGH[n]: +0x00..+0x0C IP words 0..3 (IPv4 in word 0),
  *                  +0x10 MAC_LO, +0x14 [15:0] MAC_HI, [30] IPv6, [31] valid
@@ -76,6 +85,9 @@
  *     16 MR read violations 17 MR write violations
  *     18 rx RoCE FIFO overflows (frame dropped)
  *     19 rx RoCE bad frames, e.g. FCS errors (frame dropped)
+ *     20 SENDs dropped, no receive buffer (the sender repeats them)
+ *     21 packets dropped, request not supported by the engine
+ *     22 received messages longer than their buffer
  */
 
 `resetall
@@ -124,6 +136,10 @@ module telconic_rdma_regs #(
     output wire logic                 m_sq_valid,
     input  wire logic                 m_sq_ready,
 
+    output telconic_pkg::rq_wqe_t     m_rq,
+    output wire logic                 m_rq_valid,
+    input  wire logic                 m_rq_ready,
+
     input  telconic_pkg::cqe_t        s_cq,
     input  wire logic                 s_cq_valid,
     output wire logic                 s_cq_ready,
@@ -160,7 +176,11 @@ module telconic_rdma_regs #(
     input  wire logic                 stat_cnp_suppressed,
     input  wire logic                 stat_pacer_stall,
     input  wire logic                 stat_mr_rd_violation,
-    input  wire logic                 stat_mr_wr_violation
+    input  wire logic                 stat_mr_wr_violation,
+    input  wire logic                 stat_rq_post_refused,
+    input  wire logic                 stat_rq_no_buf,
+    input  wire logic                 stat_rx_unsupported,
+    input  wire logic                 stat_rq_len_err
 );
 
 import telconic_pkg::*;
@@ -168,13 +188,15 @@ import telconic_pkg::*;
 localparam int QP_CTX_W  = $bits(qp_ctx_t);
 localparam int QP_CONN_W = $bits(qp_conn_t);
 localparam int SQ_W      = $bits(sq_wqe_t);
+localparam int RQ_W      = $bits(rq_wqe_t);
 localparam int CQE_W     = $bits(cqe_t);
 
 localparam int QP_CTX_WORDS  = (QP_CTX_W + 31) / 32;
 localparam int QP_CONN_WORDS = (QP_CONN_W + 31) / 32;
 localparam int SQ_WORDS      = (SQ_W + 31) / 32;
+localparam int RQ_WORDS      = (RQ_W + 31) / 32;
 
-if (QP_CTX_WORDS > 6 || QP_CONN_WORDS > 6 || SQ_WORDS > 7)
+if (QP_CTX_WORDS > 6 || QP_CONN_WORDS > 6 || SQ_WORDS > 7 || RQ_WORDS > 4)
     $fatal(0, "Error: staging register map too small (instance %m)");
 
 if (NEIGH_N > 16)
@@ -191,10 +213,13 @@ net_cfg_t net_cfg_reg;
 cc_cfg_t  cc_cfg_reg;
 logic [CC_W-1:0] cc_sel_reg = '0;
 logic     overflow_reg = 1'b0;
+logic     rq_refused_reg = 1'b0;
 
 logic [31:0] qp_ctx_stage_reg[QP_CTX_WORDS];
 logic [31:0] qp_conn_stage_reg[QP_CONN_WORDS];
 logic [31:0] sq_stage_reg[SQ_WORDS];
+logic [31:0] rq_stage_reg[RQ_WORDS];
+logic [31:0] cq_len_reg = '0;
 
 neigh_t neigh_reg[NEIGH_N];
 mr_t    mr_reg[N_MR];
@@ -206,6 +231,7 @@ logic   cq_irq_reg = 1'b0;
 logic qp_ctx_push_reg = 1'b0;
 logic qp_conn_push_reg = 1'b0;
 logic sq_push_reg = 1'b0;
+logic rq_push_reg = 1'b0;
 logic cq_pop_reg = 1'b0;
 
 assign net_cfg = net_cfg_reg;
@@ -226,21 +252,24 @@ assign cq_irq = cq_irq_reg;
 logic [QP_CTX_WORDS*32-1:0]  qp_ctx_flat;
 logic [QP_CONN_WORDS*32-1:0] qp_conn_flat;
 logic [SQ_WORDS*32-1:0]      sq_flat;
+logic [RQ_WORDS*32-1:0]      rq_flat;
 
 always_comb begin
     for (int i = 0; i < QP_CTX_WORDS; i++)  qp_ctx_flat[i*32 +: 32]  = qp_ctx_stage_reg[i];
     for (int i = 0; i < QP_CONN_WORDS; i++) qp_conn_flat[i*32 +: 32] = qp_conn_stage_reg[i];
     for (int i = 0; i < SQ_WORDS; i++)      sq_flat[i*32 +: 32]      = sq_stage_reg[i];
+    for (int i = 0; i < RQ_WORDS; i++)      rq_flat[i*32 +: 32]      = rq_stage_reg[i];
 end
 
 // ---------------------------------------------------------------------------
 // Command FIFOs
 // ---------------------------------------------------------------------------
 
-wire qp_ctx_fifo_s_ready, qp_conn_fifo_s_ready, sq_fifo_s_ready;
+wire qp_ctx_fifo_s_ready, qp_conn_fifo_s_ready, sq_fifo_s_ready, rq_fifo_s_ready;
 wire [QP_CTX_W-1:0]  qp_ctx_fifo_m_data;
 wire [QP_CONN_W-1:0] qp_conn_fifo_m_data;
 wire [SQ_W-1:0]      sq_fifo_m_data;
+wire [RQ_W-1:0]      rq_fifo_m_data;
 
 telconic_sync_fifo #(.WIDTH(QP_CTX_W), .DEPTH(4))
 qp_ctx_fifo_inst (
@@ -266,9 +295,18 @@ sq_fifo_inst (
     .count()
 );
 
+telconic_sync_fifo #(.WIDTH(RQ_W), .DEPTH(4))
+rq_fifo_inst (
+    .clk(clk), .rst(rst),
+    .s_data(rq_flat[RQ_W-1:0]), .s_valid(rq_push_reg), .s_ready(rq_fifo_s_ready),
+    .m_data(rq_fifo_m_data), .m_valid(m_rq_valid), .m_ready(m_rq_ready),
+    .count()
+);
+
 assign m_qp_ctx  = qp_ctx_t'(qp_ctx_fifo_m_data);
 assign m_qp_conn = qp_conn_t'(qp_conn_fifo_m_data);
 assign m_sq      = sq_wqe_t'(sq_fifo_m_data);
+assign m_rq      = rq_wqe_t'(rq_fifo_m_data);
 
 wire [CQE_W-1:0] cq_fifo_m_data;
 wire             cq_fifo_m_valid;
@@ -286,7 +324,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 20;
+localparam int CNT_N = 23;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -309,6 +347,9 @@ always_comb begin
     ev_inc[17] = stat_mr_wr_violation;
     ev_inc[18] = stat_rx_roce_overflow;
     ev_inc[19] = stat_rx_roce_bad_frame;
+    ev_inc[20] = stat_rq_no_buf;
+    ev_inc[21] = stat_rx_unsupported;
+    ev_inc[22] = stat_rq_len_err;
 end
 
 always_ff @(posedge clk) begin
@@ -354,9 +395,13 @@ assign s_axil_rd.rresp = '0;
 assign s_axil_rd.ruser = '0;
 assign s_axil_rd.rvalid = s_axil_rvalid_reg;
 
-wire [15:0] waddr = {s_axil_wr.awaddr[15:2], 2'b00};
 wire [15:0] raddr = {s_axil_rd.araddr[15:2], 2'b00};
-wire [31:0] wdata = s_axil_wr.wdata;
+
+// writes take effect one cycle after they are accepted; the response is sent in
+// that cycle, so a read behind it sees the new value
+logic        wr_en_reg = 1'b0;
+logic [15:0] waddr = '0;
+logic [31:0] wdata = '0;
 
 wire [31:0] caps = {16'(RT_QPS), 4'(CC_W), 1'b1, 1'b1, 1'b1, engine_present, 8'(NEIGH_N)};
 
@@ -371,6 +416,7 @@ always_ff @(posedge clk) begin
     qp_ctx_push_reg <= 1'b0;
     qp_conn_push_reg <= 1'b0;
     sq_push_reg <= 1'b0;
+    rq_push_reg <= 1'b0;
     cq_pop_reg <= 1'b0;
     cq_irq_reg <= 1'b0;
 
@@ -383,13 +429,21 @@ always_ff @(posedge clk) begin
     if (qp_ctx_push_reg && !qp_ctx_fifo_s_ready) overflow_reg <= 1'b1;
     if (qp_conn_push_reg && !qp_conn_fifo_s_ready) overflow_reg <= 1'b1;
     if (sq_push_reg && !sq_fifo_s_ready) overflow_reg <= 1'b1;
+    if (rq_push_reg && !rq_fifo_s_ready) overflow_reg <= 1'b1;
+    if (stat_rq_post_refused) rq_refused_reg <= 1'b1;
 
     // write
+    wr_en_reg <= 1'b0;
     if (s_axil_wr.awvalid && s_axil_wr.wvalid && !s_axil_bvalid_reg) begin
         s_axil_awready_reg <= 1'b1;
         s_axil_wready_reg <= 1'b1;
         s_axil_bvalid_reg <= 1'b1;
+        wr_en_reg <= 1'b1;
+        waddr <= {s_axil_wr.awaddr[15:2], 2'b00};
+        wdata <= s_axil_wr.wdata;
+    end
 
+    if (wr_en_reg) begin
         case (waddr)
             16'h0010: begin
                 net_cfg_reg.ipv4_en <= wdata[0];
@@ -398,7 +452,10 @@ always_ff @(posedge clk) begin
             16'h0014: net_cfg_reg.local_ip <= wdata;
             16'h0018: net_cfg_reg.local_mac[31:0] <= wdata;
             16'h001C: net_cfg_reg.local_mac[47:32] <= wdata[15:0];
-            16'h0024: if (wdata[8]) overflow_reg <= 1'b0;
+            16'h0024: begin
+                if (wdata[8]) overflow_reg <= 1'b0;
+                if (wdata[9]) rq_refused_reg <= 1'b0;
+            end
             16'h0030: net_cfg_reg.local_ip6[31:0] <= wdata;
             16'h0034: net_cfg_reg.local_ip6[63:32] <= wdata;
             16'h0038: net_cfg_reg.local_ip6[95:64] <= wdata;
@@ -431,6 +488,7 @@ always_ff @(posedge clk) begin
             16'h0118: qp_ctx_push_reg <= 1'b1;
             16'h0158: qp_conn_push_reg <= 1'b1;
             16'h021C: sq_push_reg <= 1'b1;
+            16'h0250: rq_push_reg <= 1'b1;
             16'h0600: begin
                 cc_cfg_reg.np_en <= wdata[0];
                 cc_cfg_reg.rp_en <= wdata[1];
@@ -460,6 +518,9 @@ always_ff @(posedge clk) begin
         end
         for (int i = 0; i < SQ_WORDS; i++) begin
             if (waddr == 16'h0200 + 16'(4*i)) sq_stage_reg[i] <= wdata;
+        end
+        for (int i = 0; i < RQ_WORDS; i++) begin
+            if (waddr == 16'h0240 + 16'(4*i)) rq_stage_reg[i] <= wdata;
         end
         for (int n = 0; n < N_MR; n++) begin
             if (waddr == 16'h0A00 + 16'(32*n))        mr_reg[n].va[31:0]   <= wdata;
@@ -497,7 +558,7 @@ always_ff @(posedge clk) begin
             16'h0000: s_axil_rdata_reg <= 32'h54434E01;
             16'h0004: s_axil_rdata_reg <= 32'h00020000;
             16'h0008: s_axil_rdata_reg <= caps;
-            16'h000C: s_axil_rdata_reg <= {22'd0, 1'b1, 1'b1, 8'(N_MR)};
+            16'h000C: s_axil_rdata_reg <= {12'd0, 4'(RQ_DEPTH_W), 4'(RQ_QP_W), 1'b0, engine_present, 1'b1, 1'b1, 8'(N_MR)};
             16'h0050: s_axil_rdata_reg <= {28'd0, net_cfg_reg.pfc_prio, net_cfg_reg.pfc_en};
             16'h0054: s_axil_rdata_reg <= {net_cfg_reg.pfc_xon, net_cfg_reg.pfc_xoff};
             16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
@@ -506,8 +567,8 @@ always_ff @(posedge clk) begin
             16'h0014: s_axil_rdata_reg <= net_cfg_reg.local_ip;
             16'h0018: s_axil_rdata_reg <= net_cfg_reg.local_mac[31:0];
             16'h001C: s_axil_rdata_reg <= {16'd0, net_cfg_reg.local_mac[47:32]};
-            16'h0020: s_axil_rdata_reg <= {16'(cq_count), 7'd0, overflow_reg, 5'd0,
-                                           sq_fifo_s_ready, qp_conn_fifo_s_ready, qp_ctx_fifo_s_ready};
+            16'h0020: s_axil_rdata_reg <= {16'(cq_count), 6'd0, rq_refused_reg, overflow_reg, 4'd0,
+                                           rq_fifo_s_ready, sq_fifo_s_ready, qp_conn_fifo_s_ready, qp_ctx_fifo_s_ready};
             16'h0030: s_axil_rdata_reg <= net_cfg_reg.local_ip6[31:0];
             16'h0034: s_axil_rdata_reg <= net_cfg_reg.local_ip6[63:32];
             16'h0038: s_axil_rdata_reg <= net_cfg_reg.local_ip6[95:64];
@@ -519,10 +580,12 @@ always_ff @(posedge clk) begin
             16'h0300: s_axil_rdata_reg <= 32'(cq_count);
             16'h0304: begin
                 if (cq_fifo_m_valid) begin
-                    s_axil_rdata_reg <= 32'(cq_fifo_m_data);
+                    s_axil_rdata_reg <= cq_fifo_m_data[31:0];
+                    cq_len_reg <= cq_fifo_m_data[63:32];
                     cq_pop_reg <= 1'b1;
                 end
             end
+            16'h0308: s_axil_rdata_reg <= cq_len_reg;
             16'h0600: s_axil_rdata_reg <= {30'd0, cc_cfg_reg.rp_en, cc_cfg_reg.np_en};
             16'h0604: s_axil_rdata_reg <= 32'(cc_cfg_reg.line_rate);
             16'h0608: s_axil_rdata_reg <= 32'(cc_cfg_reg.min_rate);
@@ -550,6 +613,9 @@ always_ff @(posedge clk) begin
         for (int i = 0; i < SQ_WORDS; i++) begin
             if (raddr == 16'h0200 + 16'(4*i)) s_axil_rdata_reg <= sq_stage_reg[i];
         end
+        for (int i = 0; i < RQ_WORDS; i++) begin
+            if (raddr == 16'h0240 + 16'(4*i)) s_axil_rdata_reg <= rq_stage_reg[i];
+        end
         for (int n = 0; n < N_MR; n++) begin
             if (raddr == 16'h0A00 + 16'(32*n))        s_axil_rdata_reg <= mr_reg[n].va[31:0];
             if (raddr == 16'h0A00 + 16'(32*n + 4))    s_axil_rdata_reg <= mr_reg[n].va[63:32];
@@ -575,6 +641,7 @@ always_ff @(posedge clk) begin
         s_axil_awready_reg <= 1'b0;
         s_axil_wready_reg <= 1'b0;
         s_axil_bvalid_reg <= 1'b0;
+        wr_en_reg <= 1'b0;
         s_axil_arready_reg <= 1'b0;
         s_axil_rvalid_reg <= 1'b0;
 
@@ -582,6 +649,8 @@ always_ff @(posedge clk) begin
         qp_ctx_push_reg <= 1'b0;
         qp_conn_push_reg <= 1'b0;
         sq_push_reg <= 1'b0;
+        rq_push_reg <= 1'b0;
+        rq_refused_reg <= 1'b0;
         cq_pop_reg <= 1'b0;
         cc_sel_reg <= '0;
 
