@@ -393,7 +393,9 @@ void rx_ibh_fsm(
 					//stateTable_upd_req.write(rxStateReq(meta.dest_qp, meta.psn, meta.partition_key, 0)); //TODO always +1??
 				}
 				// Write requests acknowledge, see page 313
-				else if (checkIfWrite(meta.op_code))
+				// telconic: the same for SENDs, or a lost ACK would never be repeated
+				else if (checkIfWrite(meta.op_code) || meta.op_code == RC_SEND_FIRST || meta.op_code == RC_SEND_MIDDLE ||
+						meta.op_code == RC_SEND_LAST || meta.op_code == RC_SEND_ONLY)
 				{
                     #ifdef DBG_IBV
                         m_axis_dbg.write(psnPkg(meta.op_code, meta.psn, qpState.epsn, 3));

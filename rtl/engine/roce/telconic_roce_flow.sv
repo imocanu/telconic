@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // telconic: derived from Coyote/hw/hdl/network/rdma/rdma_flow.sv (renamed). Original notices kept below.
+// Changed: the pointers are registered behind the table (one cycle more per
+// request and ACK) to shorten the paths.
 /**
  * This file is part of the Coyote <https://github.com/fpgasystems/Coyote>
  *
@@ -45,7 +47,7 @@ localparam integer RD_OP = 0;
 localparam integer WR_OP = 1;
 
 // -- FSM
-typedef enum logic[2:0]  {ST_IDLE, ST_ACK_LUP_WAIT, ST_REQ_LUP_WAIT, ST_ACK_LUP, ST_REQ_LUP} state_t;
+typedef enum logic[2:0]  {ST_IDLE, ST_ACK_LUP_WAIT, ST_REQ_LUP_WAIT, ST_ACK_LUP_REG, ST_REQ_LUP_REG, ST_ACK_LUP, ST_REQ_LUP} state_t;
 logic [2:0] state_C, state_N;
 logic [1+N_REGIONS_BITS+PID_BITS-1:0] addr_C, addr_N;
 
@@ -53,6 +55,7 @@ logic [1:0] ssn_wr;
 logic [1+N_REGIONS_BITS+PID_BITS-1:0] ssn_addr;
 logic [15:0] ssn_in;
 logic [15:0] ssn_out;
+logic [15:0] ssn_out_reg;
 
 telconic_roce_metaintf #(.STYPE(ack_t)) ack_que_in (.*);
 telconic_roce_metaintf #(.STYPE(dreq_t)) req_out (.*);
@@ -75,6 +78,10 @@ ram_sp_nc #(
     .a_data_out(ssn_out)
 );
 
+always_ff @(posedge aclk) begin
+    ssn_out_reg <= ssn_out;
+end
+
 // REG
 always_ff @(posedge aclk) begin: PROC_REG
     if (aresetn == 1'b0) begin
@@ -96,9 +103,15 @@ always_comb begin: NSL
 			state_N = (s_ack.valid) ? ST_ACK_LUP_WAIT : (s_req.valid & req_out.ready ? ST_REQ_LUP_WAIT : ST_IDLE);
 
         ST_ACK_LUP_WAIT:
+            state_N = ST_ACK_LUP_REG;
+
+        ST_ACK_LUP_REG:
             state_N = ST_ACK_LUP;
 
         ST_REQ_LUP_WAIT:
+            state_N = ST_REQ_LUP_REG;
+
+        ST_REQ_LUP_REG:
             state_N = ST_REQ_LUP;
 
         ST_REQ_LUP:
@@ -112,9 +125,9 @@ end
 
 // DP
 assign ssn_in = {7'h00, issued_next, head_next, tail_next};
-assign issued = ssn_out[2*RDMA_OST_BITS];
-assign head = ssn_out[RDMA_OST_BITS+:RDMA_OST_BITS];
-assign tail = ssn_out[0+:RDMA_OST_BITS];
+assign issued = ssn_out_reg[2*RDMA_OST_BITS];
+assign head = ssn_out_reg[RDMA_OST_BITS+:RDMA_OST_BITS];
+assign tail = ssn_out_reg[0+:RDMA_OST_BITS];
 
 always_comb begin: DP
     addr_N = addr_C;

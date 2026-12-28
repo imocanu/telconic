@@ -3,6 +3,7 @@
  * telconic: RDMA block (clk domain)
  *
  *   registers -> QP ctx / QP conn / SQ -> RoCE engine -> CQ -> registers
+ *   registers -> receive buffers (RQ) -> RoCE engine
  *   SQ WRITE/SEND -> payload fetch job -+
  *   engine READ-response request -------+-> DMA client read path -> engine
  *   engine incoming payload ---------------> DMA client write path -> host
@@ -107,6 +108,8 @@ qp_conn_t qp_conn;
 logic     qp_conn_valid, qp_conn_ready;
 sq_wqe_t  sq;
 logic     sq_valid, sq_ready;
+rq_wqe_t  rq;
+logic     rq_valid, rq_ready;
 cqe_t     cq;
 logic     cq_valid, cq_ready;
 cqe_t     eng_cq;
@@ -121,6 +124,7 @@ logic [31:0] stat_ibv_rx, stat_ibv_tx, stat_crc_drop, stat_psn_drop, stat_retran
 logic        stat_dma_rd_err, stat_dma_wr_err, stat_dma_wr_trunc;
 logic        stat_ce_rx, stat_cnp_tx, stat_cnp_rx, stat_cnp_suppressed, stat_pacer_stall;
 logic        stat_mr_rd_violation, stat_mr_wr_violation;
+logic        stat_rq_post_refused, stat_rq_no_buf, stat_rx_unsupported, stat_rq_len_err;
 
 mr_t         mr[N_MR];
 logic        mr_enforce;
@@ -159,6 +163,9 @@ regs_inst (
     .m_sq(sq),
     .m_sq_valid(sq_valid),
     .m_sq_ready(sq_ready),
+    .m_rq(rq),
+    .m_rq_valid(rq_valid),
+    .m_rq_ready(rq_ready),
     .s_cq(cq),
     .s_cq_valid(cq_valid),
     .s_cq_ready(cq_ready),
@@ -189,7 +196,11 @@ regs_inst (
     .stat_cnp_suppressed(stat_cnp_suppressed),
     .stat_pacer_stall(stat_pacer_stall),
     .stat_mr_rd_violation(stat_mr_rd_violation),
-    .stat_mr_wr_violation(stat_mr_wr_violation)
+    .stat_mr_wr_violation(stat_mr_wr_violation),
+    .stat_rq_post_refused(stat_rq_post_refused),
+    .stat_rq_no_buf(stat_rq_no_buf),
+    .stat_rx_unsupported(stat_rx_unsupported),
+    .stat_rq_len_err(stat_rq_len_err)
 );
 
 // ---------------------------------------------------------------------------
@@ -212,6 +223,7 @@ always_comb begin
     fetch_job_in.qpn = sq.qpn;
     fetch_job_in.last = 1'b1;
     fetch_job_in.no_buf = 1'b0;
+    fetch_job_in.dma = 1'b1;
     fetch_job_in.rd_done = 1'b0;
 end
 
@@ -483,6 +495,9 @@ engine_inst (
     .s_sq(sq),
     .s_sq_valid(sq_valid && (!sq_needs_fetch || fetch_fifo_s_ready)),
     .s_sq_ready(eng_sq_ready),
+    .s_rq(rq),
+    .s_rq_valid(rq_valid),
+    .s_rq_ready(rq_ready),
     .m_cq(eng_cq),
     .m_cq_valid(eng_cq_valid),
     .m_cq_ready(eng_cq_ready),
@@ -514,7 +529,11 @@ engine_inst (
     .stat_ibv_tx(stat_ibv_tx),
     .stat_crc_drop(stat_crc_drop),
     .stat_psn_drop(stat_psn_drop),
-    .stat_retrans(stat_retrans)
+    .stat_retrans(stat_retrans),
+    .stat_rq_post_refused(stat_rq_post_refused),
+    .stat_rq_no_buf(stat_rq_no_buf),
+    .stat_rx_unsupported(stat_rx_unsupported),
+    .stat_rq_len_err(stat_rq_len_err)
 );
 
 endmodule

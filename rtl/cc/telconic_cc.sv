@@ -285,8 +285,10 @@ tx_arb_inst (
     .m_axis(tx_arb_out)
 );
 
-telconic_axis_pass
+telconic_axis_register
 tx_out_inst (
+    .clk(clk),
+    .rst(rst),
     .s_axis(tx_arb_out),
     .m_axis(m_axis_net_tx)
 );
