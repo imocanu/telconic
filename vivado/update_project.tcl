@@ -19,7 +19,7 @@ foreach {fileset wanted} [list sources_1 $all_sources constrs_1 $constraints] {
     foreach f [get_files -quiet -of_objects [get_filesets $fileset]] {
         set p [file normalize $f]
         set in_repo 0
-        foreach d {rtl boards constraints} {
+        foreach d {rtl boards constraints hls} {
             if {[string first $root/$d/ $p] == 0} { set in_repo 1 }
         }
         if {$p in $wanted} {

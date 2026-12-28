@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: CERN-OHL-S-2.0
+#
+# Run the RDMA bench (two telconic_rdma blocks back to back) in xsim. Generates
+# the RoCE core first if needed. Needs the Vivado and Vitis tools on PATH.
+# Usage: tb/rdma/run.sh [xsim options, e.g. --testplusarg show]
+# PARTS="0 3s" runs only these parts (see tb_telconic_rdma.sv).
+
+set -eo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$here/../..
+part=${PART:-xcku3p-ffvb676-1-e}
+
+"$root/hls/build.sh" "$part"
+
+files() {
+    local d f
+    d=$(dirname "$1")
+    while read -r f; do
+        case $f in
+            "") ;;
+            *.f) files "$d/$f" ;;
+            *) realpath "$d/$f" ;;
+        esac
+    done <"$1"
+}
+mapfile -t src < <(for f in lib/lib.f common/common.f rdma/rdma.f cc/cc.f engine/engine_hls.f engine/engine.f; do
+    files "$root/rtl/$f"; done | awk '!seen[$0]++')
+
+mkdir -p "$here/build"
+cd "$here/build"
+# the core rarely changes, so it is compiled into its own library once
+if [ ! xsim.dir/core -nt "$root/hls/build/$part/verilog" ]; then
+    xvlog --nolog --work core "$root/hls/build/$part/verilog"/*.v >core.txt || { grep ERROR core.txt; exit 1; }
+fi
+xvlog --nolog -sv -d TELCONIC_ROCE_HLS -i "$root/rtl/engine/roce" "$root/rtl/telconic_pkg.sv" \
+    "${src[@]}" "$here/tb_node.sv" "$here/tb_telconic_rdma.sv" >rtl.txt || { grep ERROR rtl.txt; exit 1; }
+xelab --nolog -L core --mt 8 --timescale 1ns/1ps -s tb tb_telconic_rdma >elab.txt || { grep ERROR elab.txt; exit 1; }
+# every part in its own directory, all at the same time; s: with link stalls
+parts=${PARTS:-0 1 2 3 4 5 6 7 8 9 0s 1s 2s 9s}
+for p in $parts; do
+    args=(--testplusarg "part=${p%s}")
+    if [ "$p" != "${p%s}" ]; then args+=(--testplusarg stall); fi
+    rm -rf "part$p"
+    mkdir "part$p"
+    cp -r xsim.dir "part$p/"
+    (cd "part$p" && timeout 600 xsim tb --nolog --runall "${args[@]}" "$@" >sim.txt 2>&1) &
+done
+wait
+
+status=0
+for p in $parts; do
+    echo "=== part $p"
+    grep -E '^( *ok |FAIL|ERROR|Fatal|Error|PASS|  [a-z0-9]|[0-9]+ and)' "part$p/sim.txt" || true
+    grep -q '^PASS$' "part$p/sim.txt" || status=1
+done
+if [ $status = 0 ]; then echo "all parts passed"; else echo "some parts FAILED"; fi
+exit $status

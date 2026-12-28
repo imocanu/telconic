@@ -4,8 +4,8 @@
 #
 #   make                 lint telconic_pcie_us with the null RoCE engine
 #   make TOP=telconic
-#   make ROCE_HLS=1      add the RoCE stack (engine/engine_hls.f); needs a
-#                        definition of the HLS core telconic_rocev2_ip
+#   make ROCE_HLS=1      add the RoCE stack (engine/engine_hls.f) and the core
+#                        that hls/build.sh generated for HLS_PART
 #
 # All sources are inside the project (rtl/); no external repositories needed.
 
@@ -18,6 +18,8 @@ INCDIRS = +incdir+$(RTL_DIR)/engine/roce
 ifeq ($(ROCE_HLS), 1)
 	SOURCES += $(RTL_DIR)/engine/engine_hls.f
 	DEFINES += +define+TELCONIC_ROCE_HLS
+	HLS_PART ?= xcku3p-ffvb676-1-e
+	CORE := $(wildcard ../hls/build/$(HLS_PART)/verilog/*.v)
 endif
 
 # expand .f file lists (paths are relative to each list's directory)
@@ -35,7 +37,7 @@ VERILATOR ?= verilator
 lint:
 	$(VERILATOR) --lint-only -Wall -Wno-fatal \
 		-Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY \
-		--top-module $(TOP) -GSIM=1\'b1 $(INCDIRS) $(DEFINES) $(FILES)
+		--top-module $(TOP) -GSIM=1\'b1 $(INCDIRS) $(DEFINES) $(FILES) $(CORE)
 
 files:
 	@echo $(FILES) | tr ' ' '\n'

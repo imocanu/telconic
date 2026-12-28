@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: CERN-OHL-S-2.0
+/*
+ * RDMA bench: two telconic_rdma blocks with the RoCE core, connected back to
+ * back (IP packets, below the Ethernet shim). Work requests go through the
+ * registers; the data is checked in the host memories.
+ *
+ * The link can drop or damage one packet. Each packet is also checked on the
+ * link, with an ICRC computed here.
+ *
+ * +part=N selects the tests: 0 WRITE, 1 READ, 2 several requests, refused
+ * requests and SEND, 3 to 6 WRITE and 7, 8 READ with a lost or damaged packet,
+ * 9 memory regions. run.sh runs them all at the same time.
+ * +stall stops the link at random.
+ */
+
+`timescale 1ns / 1ps
+
+module tb_telconic_rdma;
+
+import telconic_pkg::*;
+
+localparam logic [31:0] IP0 = 32'h0A000001, IP1 = 32'h0A000002;
+
+logic clk = 1'b0;
+logic rst = 1'b1;
+always #2 clk = !clk;
+
+telconic_axis_if #(.DATA_W(512), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) tx[2](), rx[2]();
+
+tb_node #(.ID(0)) n0(.clk(clk), .rst(rst), .s_axis_net_rx(rx[0]), .m_axis_net_tx(tx[0]));
+tb_node #(.ID(1)) n1(.clk(clk), .rst(rst), .s_axis_net_rx(rx[1]), .m_axis_net_tx(tx[1]));
+
+int errors = 0;
+int pkts[2] = '{0, 0};
+// index of the packet to drop / damage, counted by pkts; -1: none
+int drop_at[2] = '{-1, -1};
+int bad_at[2] = '{-1, -1};
+bit show = 1'b0;
+bit stall = 1'b0;
+
+// link: tx[i] -> rx[1-i]
+for (genvar i = 0; i < 2; i++) begin : link
+    logic go = 1'b1;
+    byte unsigned q[$];
+
+    wire drop = pkts[i] == drop_at[i];
+    wire bad = pkts[i] == bad_at[i] && tx[i].tlast;
+
+    assign rx[1-i].tdata  = tx[i].tdata ^ 512'(bad);
+    assign rx[1-i].tkeep  = tx[i].tkeep;
+    assign rx[1-i].tstrb  = tx[i].tkeep;
+    assign rx[1-i].tid    = '0;
+    assign rx[1-i].tdest  = '0;
+    assign rx[1-i].tuser  = '0;
+    assign rx[1-i].tlast  = tx[i].tlast;
+    assign rx[1-i].tvalid = tx[i].tvalid && !drop && go;
+    assign tx[i].tready   = (rx[1-i].tready || drop) && go;
+
+    // never take back an offered beat
+    always @(posedge clk) begin
+        if (stall && !(rx[1-i].tvalid && !rx[1-i].tready)) go <= $urandom_range(3) == 0;
+    end
+
+    always @(posedge clk) begin
+        if (!rst && tx[i].tvalid && tx[i].tready) begin
+            for (int b = 0; b < 64; b++) if (tx[i].tkeep[b]) q.push_back(tx[i].tdata[b*8 +: 8]);
+            if (tx[i].tlast) begin
+                check_packet(i, q);
+                q.delete();
+                pkts[i] <= pkts[i] + 1;
+            end
+        end
+    end
+end
+
+function automatic void fail(input string s);
+    errors++;
+    $display("ERROR at %0t: %s", $realtime, s);
+endfunction
+
+logic [31:0] crc_table[256];
+
+initial begin
+    for (int i = 0; i < 256; i++) begin
+        crc_table[i] = i;
+        repeat (8) crc_table[i] = crc_table[i][0] ? (crc_table[i] >> 1) ^ 32'hEDB88320 : crc_table[i] >> 1;
+    end
+end
+
+// IPv4, UDP and BTH fields, and the ICRC (RoCEv2 annex A17)
+function automatic void check_packet(input int i, ref byte unsigned p[$]);
+    int n, len, ulen;
+    logic [31:0] crc, got;
+    n = p.size();
+    if (n < 48) begin
+        fail($sformatf("node %0d sent %0d bytes", i, n));
+        return;
+    end
+    len = {p[2], p[3]};
+    ulen = {p[24], p[25]};
+    if (show) $display("  %0d->%0d op %h qp %h psn %h, %0d bytes", i, 1-i, p[28],
+        {p[33], p[34], p[35]}, {p[37], p[38], p[39]}, n);
+    if (p[0] != 8'h45 || p[9] != 8'd17 || len != n || ulen != n-20 || {p[22], p[23]} != ROCE_UDP_PORT)
+        fail($sformatf("node %0d: bad header: %h, IP length %0d, UDP length %0d, sent %0d", i, p[0], len, ulen, n));
+    if ({p[12], p[13], p[14], p[15]} != (i ? IP1 : IP0) || {p[16], p[17], p[18], p[19]} != (i ? IP0 : IP1))
+        fail($sformatf("node %0d: bad IP addresses %h -> %h", i, {p[12], p[13], p[14], p[15]}, {p[16], p[17], p[18], p[19]}));
+    crc = 32'hFFFFFFFF;
+    for (int k = -8; k < n-4; k++) begin
+        logic [7:0] b;
+        // masked: TOS, TTL, IP and UDP checksums, BTH resv8a
+        b = (k < 0 || k == 1 || k == 8 || k == 10 || k == 11 || k == 26 || k == 27 || k == 32) ? 8'hFF : p[k];
+        crc = (crc >> 8) ^ crc_table[8'(crc) ^ b];
+    end
+    crc = ~crc;
+    got = {p[n-1], p[n-2], p[n-3], p[n-4]};
+    if (crc != got) fail($sformatf("node %0d: ICRC %h, expected %h", i, got, crc));
+endfunction
+
+function automatic byte unsigned pat(input int seed, input int k);
+    return 8'((k * 7 + (k >> 8) * 13 + seed * 31) & 255);
+endfunction
+
+// WRITE or READ started by node 0; checks data, the bytes around it and the completion
+task automatic xfer(input string name, input bit is_read, input logic [15:0] qpn, input int len,
+        input int src_off = 0, input int dst_off = 0, input int timeout_us = 50);
+    static int seed = 1;
+    longint unsigned s, d;
+    cqe_t e;
+    bit ok;
+    int bad, e0;
+    e0 = errors;
+    seed++;
+    s = 'h20000 + src_off;
+    d = 'h80000 + dst_off;
+    for (int k = 0; k < len; k++) if (is_read) n1.mem[s+k] = pat(seed, k); else n0.mem[s+k] = pat(seed, k);
+    for (int k = -64; k < len+64; k++) if (is_read) n0.mem[d+k] = 8'hEE; else n1.mem[d+k] = 8'hEE;
+
+    if (is_read) n0.post(SQ_OP_READ, qpn, d, s, len);
+    else         n0.post(SQ_OP_WRITE, qpn, s, d, len);
+    n0.poll_cq(e, ok, timeout_us);
+    if (!ok) fail("no completion");
+    else if (e.error || e.qpn != qpn) fail($sformatf("completion %h: qpn %0d error %b", e, e.qpn, e.error));
+
+    // the ACK of a WRITE can arrive before the data is in the remote host memory
+    if (!is_read) #4us;
+
+    bad = 0;
+    for (int k = -64; k < len+64; k++) begin
+        byte unsigned want, got;
+        want = k < 0 || k >= len ? 8'hEE : pat(seed, k);
+        got = is_read ? n0.mem[d+k] : n1.mem[d+k];
+        if (got != want) begin
+            if (bad == 0) $display("  first difference at byte %0d: %h, expected %h", k, got, want);
+            bad++;
+        end
+    end
+    if (bad != 0) fail($sformatf("%0d bytes differ", bad));
+    // one completion only
+    n0.poll_cq(e, ok, 2);
+    if (ok) fail("more than one completion");
+    $display("%-4s %s, %0d bytes (%0t)", errors == e0 ? "ok" : "FAIL", name, len, $realtime);
+endtask
+
+task automatic expect_error(input string name, input logic [4:0] op, input int len);
+    cqe_t e;
+    bit ok;
+    int e0;
+    e0 = errors;
+    n0.post(op, 1, 'h20000, 'h80000, len);
+    n0.poll_cq(e, ok);
+    if (!ok || !e.error) fail("request was not refused");
+    $display("%-4s %s", errors == e0 ? "ok" : "FAIL", name);
+endtask
+
+initial begin
+    #20ms;
+    $display("ERROR: bench timeout");
+    $display("FAIL");
+    $finish;
+end
+
+initial begin
+    cqe_t e;
+    bit ok;
+    int c, c2, e0, p0, part;
+    logic [31:0] v;
+    show = $test$plusargs("show");
+    stall = $test$plusargs("stall");
+    if (!$value$plusargs("part=%d", part)) part = 0;
+    repeat (50) @(posedge clk);
+    rst <= 1'b0;
+    repeat (300) @(posedge clk);
+
+    n0.rd(16'h0008, v);
+    if (!v[8]) fail("the RoCE engine is missing");
+    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
+    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    // QP 2 wraps around the largest PSN
+    n0.setup_qp(1, IP1, 24'h001000, 24'h002000);
+    n1.setup_qp(1, IP0, 24'h002000, 24'h001000);
+    n0.setup_qp(2, IP1, 24'hFFFFFD, 24'hFFFFFE);
+    n1.setup_qp(2, IP0, 24'hFFFFFE, 24'hFFFFFD);
+    repeat (300) @(posedge clk);
+
+    for (int r = 0; r < 2; r++) if (part == r) begin
+        string op;
+        op = r ? "READ" : "WRITE";
+        xfer(op, r, 1, 64);
+        xfer(op, r, 1, 4);
+        xfer(op, r, 1, 1000);
+        xfer(op, r, 1, 4096);
+        xfer(op, r, 1, 4100);
+        xfer(op, r, 1, 40000);
+        xfer({op, ", unaligned"}, r, 1, 9000, 13, 7);
+        xfer({op, ", odd length"}, r, 1, 61);
+        xfer({op, ", odd length"}, r, 1, 4097);
+        xfer({op, ", more packets than the window"}, r, 1, 100000);
+        xfer({op, ", second QP, PSN wraps"}, r, 2, 20000);
+    end
+
+    if (part == 2) begin
+    // several requests at once, on two QPs; only the last ones are signaled
+    e0 = errors;
+    for (int k = 0; k < 60000; k++) begin
+        n0.mem['h20000+k] = pat(99, k);
+        n1.mem['h80000+k] = 0;
+    end
+    for (int j = 0; j < 12; j++) n0.post(SQ_OP_WRITE, 16'(1 + j%2), 'h20000 + j*5000, 'h80000 + j*5000, 5000, j >= 10);
+    c = 0;
+    repeat (2) begin
+        n0.poll_cq(e, ok);
+        if (ok && !e.error) c++;
+    end
+    if (c != 2) fail($sformatf("%0d of 2 completions", c));
+    #4us;
+    c = 0;
+    for (int k = 0; k < 60000; k++) if (n1.mem['h80000+k] != pat(99, k)) c++;
+    if (c != 0) fail($sformatf("%0d bytes differ", c));
+    $display("%-4s 12 WRITEs on two QPs", errors == e0 ? "ok" : "FAIL");
+
+    // refused requests must not disturb the next one
+    expect_error("WRITE without data is refused", SQ_OP_WRITE, 0);
+    expect_error("WRITE with immediate is refused", SQ_OP_IMMED, 64);
+    xfer("WRITE after refused requests", 0, 1, 5000);
+
+    // incoming SEND: no receive queue, so nothing may be written
+    e0 = errors;
+    n1.counter(17, c);
+    n0.post(SQ_OP_SEND, 1, 'h20000, 0, 6000);
+    n0.poll_cq(e, ok);
+    if (!ok || e.error) fail("SEND did not complete");
+    repeat (500) @(posedge clk);
+    n1.counter(17, c2);
+    if (c2 != c + 2) fail($sformatf("%0d discarded packets, expected 2", c2 - c));
+    $display("%-4s SEND completes, its data is discarded", errors == e0 ? "ok" : "FAIL");
+    xfer("WRITE after SEND", 0, 1, 5000);
+
+    end
+
+    if (part == 3) begin
+    // lost and damaged packets
+    p0 = pkts[0]; drop_at[0] = p0 + 1;
+    xfer("WRITE, second packet lost", 0, 1, 20000, 0, 0, 3000);
+    xfer("WRITE after errors", 0, 1, 20000);
+    end
+
+    if (part == 4) begin
+    p0 = pkts[0]; drop_at[0] = p0;
+    xfer("WRITE, only packet lost", 0, 1, 3000, 0, 0, 3000);
+    xfer("WRITE after errors", 0, 1, 20000);
+    end
+
+    if (part == 5) begin
+    p0 = pkts[1]; drop_at[1] = p0;
+    xfer("WRITE, ACK lost", 0, 1, 3000, 0, 0, 3000);
+    xfer("WRITE after errors", 0, 1, 20000);
+    end
+
+    if (part == 6) begin
+    p0 = pkts[0]; bad_at[0] = p0 + 1;
+    n1.counter(5, c);
+    xfer("WRITE, second packet damaged", 0, 1, 20000, 0, 0, 3000);
+    n1.counter(5, c2);
+    if (c2 != c + 1) fail($sformatf("%0d ICRC errors counted, expected 1", c2 - c));
+    p0 = pkts[1]; bad_at[1] = p0;
+    xfer("WRITE, ACK damaged", 0, 1, 3000, 0, 0, 3000);
+    end
+
+    if (part == 7) begin
+    p0 = pkts[0]; drop_at[0] = p0;
+    xfer("READ, request lost", 1, 1, 6000, 0, 0, 3000);
+    xfer("READ after errors", 1, 1, 20000);
+    end
+
+    if (part == 8) begin
+    p0 = pkts[1]; drop_at[1] = p0 + 1;
+    xfer("READ, second response lost", 1, 1, 12000, 0, 0, 3000);
+    n0.counter(7, c);
+    if (c == 0) fail("no retransmission counted");
+    xfer("WRITE after errors", 0, 1, 20000);
+    xfer("READ after errors", 1, 1, 20000);
+
+    end
+
+    if (part == 9) begin
+    // memory regions
+    n0.set_mr(0, 'h80000, 'h20000, 'h80000, 1, 0);
+    n0.wr(16'h0048, 1);
+    n1.set_mr(0, 'h20000, 'h20000, 'h20000, 0, 1);
+    n1.set_mr(1, 'h80000, 'h8000, 'h80000, 1, 0);
+    n1.wr(16'h0048, 1);
+    xfer("WRITE into a memory region", 0, 1, 20000);
+    xfer("READ from a memory region", 1, 1, 20000);
+    e0 = errors;
+    n1.counter(17, c);
+    n1.mem['h90000] = 8'h5A;
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h90000, 64);
+    n0.poll_cq(e, ok);
+    repeat (500) @(posedge clk);
+    n1.counter(17, c2);
+    if (c2 != c + 1 || n1.mem['h90000] != 8'h5A) fail("WRITE outside of the regions was not blocked");
+    $display("%-4s WRITE outside of the regions is blocked", errors == e0 ? "ok" : "FAIL");
+
+    end
+
+    if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");
+    if (n0.null_access + n1.null_access != 0) fail("DMA to address 0");
+    $display("%0d and %0d packets sent", pkts[0], pkts[1]);
+    $display("%s", errors == 0 ? "PASS" : "FAIL");
+    $finish;
+end
+
+endmodule

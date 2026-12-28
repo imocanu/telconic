@@ -68,6 +68,8 @@ package telconic_pkg;
         logic [31:0] len;
         logic [15:0] qpn;
         logic        last;
+        logic        no_buf;       // no host buffer (incoming SEND): discard the data
+        logic        rd_done;      // last packet of a signaled READ
     } mem_req_t;
 
     // Completion queue entry (32 bits, read by software from the CQ FIFO)
