@@ -125,6 +125,10 @@ logic        stat_dma_rd_err, stat_dma_wr_err, stat_dma_wr_trunc;
 logic        stat_ce_rx, stat_cnp_tx, stat_cnp_rx, stat_cnp_suppressed, stat_pacer_stall;
 logic        stat_mr_rd_violation, stat_mr_wr_violation;
 logic        stat_rq_post_refused, stat_rq_no_buf, stat_rx_unsupported, stat_rq_len_err;
+logic        stat_qp_failed;
+
+retry_cfg_t  retry_cfg;
+logic [2**CORE_QP_W-1:0] qp_err;
 
 mr_t         mr[N_MR];
 logic        mr_enforce;
@@ -152,6 +156,7 @@ regs_inst (
     .neigh(neigh),
     .mr(mr),
     .mr_enforce(mr_enforce),
+    .retry_cfg(retry_cfg),
     .cq_irq(cq_irq),
 
     .m_qp_ctx(qp_ctx),
@@ -177,6 +182,7 @@ regs_inst (
     .cc_stat_active(cc_stat_active),
 
     .engine_present(engine_present),
+    .qp_err(qp_err),
     .stat_rx_roce_pkt(stat_rx_roce_pkt),
     .stat_rx_roce_overflow(stat_rx_roce_overflow),
     .stat_rx_roce_bad_frame(stat_rx_roce_bad_frame),
@@ -200,7 +206,8 @@ regs_inst (
     .stat_rq_post_refused(stat_rq_post_refused),
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
-    .stat_rq_len_err(stat_rq_len_err)
+    .stat_rq_len_err(stat_rq_len_err),
+    .stat_qp_failed(stat_qp_failed)
 );
 
 // ---------------------------------------------------------------------------
@@ -524,6 +531,8 @@ engine_inst (
     .local_ip(net_cfg.local_ip),
     .local_ip6(net_cfg.local_ip6),
     .ipv6_en(net_cfg.ipv6_en),
+    .retry_cfg(retry_cfg),
+    .qp_err(qp_err),
     .engine_present(engine_present),
     .stat_ibv_rx(stat_ibv_rx),
     .stat_ibv_tx(stat_ibv_tx),
@@ -533,7 +542,8 @@ engine_inst (
     .stat_rq_post_refused(stat_rq_post_refused),
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
-    .stat_rq_len_err(stat_rq_len_err)
+    .stat_rq_len_err(stat_rq_len_err),
+    .stat_qp_failed(stat_qp_failed)
 );
 
 endmodule

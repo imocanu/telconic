@@ -30,6 +30,20 @@
 
 import telconic_roce_pkg::*;
 
+/*
+ * telconic: this module also keeps the error state of the QPs.
+ *
+ * The core reports a QP that failed (s_ack.ctl) and then every request that it
+ * drops, as an ACK with s_ack.err. From then on requests for the QP are refused
+ * here: they are taken from s_req without going to the core (req_refused in that
+ * cycle). This starts once the QP has nothing in the core any more, so all
+ * completions of a QP stay in order. Every request that is signaled gives one
+ * completion; its status is in m_ack.rsrvd: the reason for the first one after a
+ * failure, CQE_ST_FLUSH for the others.
+ *
+ * Writing the QP context (s_ctx_start) ends the error state. Until the core
+ * confirms it (ctx_busy), requests for this QP wait here.
+ */
 module telconic_roce_flow (
     telconic_roce_metaintf.s                  s_req,
     telconic_roce_metaintf.m                  m_req,
@@ -37,22 +51,31 @@ module telconic_roce_flow (
     telconic_roce_metaintf.s                  s_ack,
     telconic_roce_metaintf.m                  m_ack,
 
+    input  logic                s_ctx_start,
+    input  logic [7:0]          s_ctx_qpn,
+    output logic                ctx_busy,
+    output logic [255:0]        qp_err,
+    output logic                qp_failed,      // pulse
+    output logic                req_refused,
+
     input  logic                aclk,
     input  logic                aresetn
 );
 
 localparam integer RDMA_N_OST = RDMA_N_WR_OUTSTANDING;
 localparam integer RDMA_OST_BITS = $clog2(RDMA_N_OST);
-localparam integer RD_OP = 0;
-localparam integer WR_OP = 1;
+localparam integer QP_BITS = 8;
+localparam logic [2:0] ST_FLUSH = 3'(telconic_pkg::CQE_ST_FLUSH);
 
 // -- FSM
-typedef enum logic[2:0]  {ST_IDLE, ST_ACK_LUP_WAIT, ST_REQ_LUP_WAIT, ST_ACK_LUP_REG, ST_REQ_LUP_REG, ST_ACK_LUP, ST_REQ_LUP} state_t;
-logic [2:0] state_C, state_N;
-logic [1+N_REGIONS_BITS+PID_BITS-1:0] addr_C, addr_N;
+// ST_OTH_*: look up the other direction (READ or WRITE/SEND) of a failed QP
+typedef enum logic[3:0]  {ST_IDLE, ST_ACK_LUP_WAIT, ST_REQ_LUP_WAIT, ST_ACK_LUP_REG, ST_REQ_LUP_REG, ST_ACK_LUP, ST_REQ_LUP,
+        ST_OTH_LUP_WAIT, ST_OTH_LUP_REG, ST_OTH_LUP} state_t;
+state_t state_C, state_N;
+logic [1+QP_BITS-1:0] addr_C, addr_N;
 
 logic [1:0] ssn_wr;
-logic [1+N_REGIONS_BITS+PID_BITS-1:0] ssn_addr;
+logic [1+QP_BITS-1:0] ssn_addr;
 logic [15:0] ssn_in;
 logic [15:0] ssn_out;
 logic [15:0] ssn_out_reg;
@@ -64,10 +87,69 @@ logic [RDMA_OST_BITS-1:0] tail, tail_next;
 logic [RDMA_OST_BITS-1:0] head, head_next;
 logic issued, issued_next;
 
+wire [QP_BITS-1:0] ack_qp = QP_BITS'({s_ack.data.ack.vfid, s_ack.data.ack.pid});
+wire [QP_BITS-1:0] req_qp = QP_BITS'({s_req.data.req_1.vfid, s_req.data.req_1.pid});
+
+// Error state
+logic [2**QP_BITS-1:0] err_reg = '0;
+logic err_C = 1'b0;                     // of the QP at addr_C
+logic ctx_busy_reg = 1'b0;
+logic [QP_BITS-1:0] ctx_qp_reg = '0;
+logic failed_reg = 1'b0;
+(* ram_style = "distributed" *)
+logic [2:0] reason_mem[2**QP_BITS];     // status of the next failed request
+
+logic err_cpl;                          // a failed request completes
+logic [QP_BITS-1:0] err_qp;
+logic [2:0] err_status;
+
+wire ctl_fire = s_ack.valid && s_ack.ready && s_ack.data.ctl;
+
+assign ctx_busy = ctx_busy_reg;
+assign qp_err = err_reg;
+assign qp_failed = failed_reg;
+
+assign err_qp = s_ack.valid && s_ack.ready ? ack_qp : addr_C[QP_BITS-1:0];
+assign err_status = reason_mem[err_qp];
+
+always_ff @(posedge aclk) begin
+    failed_reg <= 1'b0;
+    err_C <= err_reg[addr_C[QP_BITS-1:0]];
+
+    if (ctl_fire) begin
+        if (s_ack.data.last) begin
+            // the QP context is in place
+            err_reg[ack_qp] <= s_ack.data.status != 0;
+            ctx_busy_reg <= 1'b0;
+        end else begin
+            err_reg[ack_qp] <= 1'b1;
+            // the core failed the QP, rather than software
+            failed_reg <= !err_reg[ack_qp] && s_ack.data.status != ST_FLUSH;
+        end
+    end
+
+    // a second report for the same failure changes nothing
+    if (ctl_fire && (s_ack.data.last || !err_reg[ack_qp])) begin
+        reason_mem[ack_qp] <= s_ack.data.status;
+    end else if (err_cpl) begin
+        reason_mem[err_qp] <= ST_FLUSH;
+    end
+
+    if (s_ctx_start) begin
+        ctx_busy_reg <= 1'b1;
+        ctx_qp_reg <= s_ctx_qpn;
+    end
+
+    if (aresetn == 1'b0) begin
+        err_reg <= '0;
+        ctx_busy_reg <= 1'b0;
+        failed_reg <= 1'b0;
+    end
+end
 
 // Pointer table
 ram_sp_nc #(
-    .ADDR_BITS(1+N_REGIONS_BITS+PID_BITS),
+    .ADDR_BITS(1+QP_BITS),
     .DATA_BITS(16)
 ) inst_pntr_table (
     .clk(aclk),
@@ -94,13 +176,17 @@ always_ff @(posedge aclk) begin: PROC_REG
     end
 end
 
+// a completion must fit into the queue before its ACK or request is taken
+wire ack_go = s_ack.valid && ack_que_in.ready;
+wire req_go = s_req.valid && req_out.ready && ack_que_in.ready && !(ctx_busy_reg && ctx_qp_reg == req_qp);
+
 // NSL
 always_comb begin: NSL
 	state_N = state_C;
 
 	case(state_C)
 		ST_IDLE: 
-			state_N = (s_ack.valid) ? ST_ACK_LUP_WAIT : (s_req.valid & req_out.ready ? ST_REQ_LUP_WAIT : ST_IDLE);
+			state_N = ack_go ? (s_ack.data.ctl ? ST_IDLE : ST_ACK_LUP_WAIT) : (req_go ? ST_REQ_LUP_WAIT : ST_IDLE);
 
         ST_ACK_LUP_WAIT:
             state_N = ST_ACK_LUP_REG;
@@ -115,9 +201,21 @@ always_comb begin: NSL
             state_N = ST_REQ_LUP;
 
         ST_REQ_LUP:
+            state_N = err_C && !issued ? ST_OTH_LUP_WAIT : ST_IDLE;
+
+        ST_OTH_LUP_WAIT:
+            state_N = ST_OTH_LUP_REG;
+
+        ST_OTH_LUP_REG:
+            state_N = ST_OTH_LUP;
+
+        ST_OTH_LUP:
             state_N = ST_IDLE;
 
         ST_ACK_LUP:
+            state_N = ST_IDLE;
+
+        default:
             state_N = ST_IDLE;
 
 	endcase // state_C
@@ -137,9 +235,12 @@ always_comb begin: DP
 
     ack_que_in.valid = 1'b0;
     ack_que_in.data = s_ack.data.ack;
+    ack_que_in.data.rsrvd = '0;
+    err_cpl = 1'b0;
 
     // Req
     s_req.ready = 1'b0;
+    req_refused = 1'b0;
     req_out.valid = 1'b0;
     req_out.data = s_req.data;
     req_out.data.req_1.offs = head;
@@ -155,15 +256,19 @@ always_comb begin: DP
 
     case(state_C)
         ST_IDLE: begin
-            if(s_ack.valid) begin
+            if(ack_go) begin
                 s_ack.ready = 1'b1;
-                ack_que_in.valid = s_ack.data.last;
+                ack_que_in.valid = s_ack.data.last && !s_ack.data.ctl;
+                if (s_ack.data.err) begin
+                    ack_que_in.data.rsrvd = err_status;
+                    err_cpl = ack_que_in.valid;
+                end
 
-                ssn_addr = {is_opcode_rd_resp(s_ack.data.ack.opcode), s_ack.data.ack.vfid[N_REGIONS_BITS-1:0], s_ack.data.ack.pid};
+                ssn_addr = {is_opcode_rd_resp(s_ack.data.ack.opcode), ack_qp};
                 addr_N = ssn_addr;
             end
-            else if(s_req.valid & req_out.ready) begin
-                ssn_addr = {is_opcode_rd_req(s_req.data.req_1.opcode), s_req.data.req_1.vfid[N_REGIONS_BITS-1:0], s_req.data.req_1.pid};
+            else if(req_go) begin
+                ssn_addr = {is_opcode_rd_req(s_req.data.req_1.opcode), req_qp};
                 addr_N = ssn_addr;
             end
         end
@@ -181,7 +286,11 @@ always_comb begin: DP
         end
 
         ST_REQ_LUP: begin
-            if(!issued || (head != tail)) begin
+            if (err_C) begin
+                ssn_addr = {!addr_C[QP_BITS], addr_C[QP_BITS-1:0]};
+                addr_N = ssn_addr;
+            end
+            else if(!issued || (head != tail)) begin
                 req_out.valid = 1'b1;
                 s_req.ready = 1'b1;       
 
@@ -193,6 +302,23 @@ always_comb begin: DP
                 ssn_addr = addr_C;
             end
         end
+
+        ST_OTH_LUP: begin
+            if (!issued) begin
+                s_req.ready = 1'b1;
+                req_refused = 1'b1;
+
+                ack_que_in.valid = s_req.data.req_1.last;
+                ack_que_in.data = '0;
+                ack_que_in.data.opcode = is_opcode_rd_req(s_req.data.req_1.opcode) ? RC_RDMA_READ_RESP_ONLY : RC_ACK;
+                ack_que_in.data.pid = s_req.data.req_1.pid;
+                ack_que_in.data.vfid = s_req.data.req_1.vfid;
+                ack_que_in.data.rsrvd = err_status;
+                err_cpl = ack_que_in.valid;
+            end
+        end
+
+        default: ;
 
     endcase
 

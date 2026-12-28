@@ -220,12 +220,12 @@ endtask
 
 // queue pair 'qpn' on both ends; PSNs as in a connection set up by software
 task automatic setup_qp(input logic [15:0] qpn, input logic [31:0] remote_ip,
-        input logic [23:0] tx_psn, input logic [23:0] rx_psn);
+        input logic [23:0] tx_psn, input logic [23:0] rx_psn, input logic [31:0] state = 32'd3);
     qp_ctx_t  c;
     qp_conn_t n;
     logic [191:0] w;
     c = '0;
-    c.new_state = 32'd3;
+    c.new_state = state;
     c.qp_num = 24'(qpn);
     // the core sends with remote_psn and expects local_psn
     c.remote_psn = tx_psn;

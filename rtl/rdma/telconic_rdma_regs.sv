@@ -21,6 +21,7 @@
  *                             [2] SQ FIFO space, [3] RQ FIFO space,
  *                             [8] commit overflow (sticky), [9] receive buffer
  *                             refused: queue full or QP without one (sticky),
+ *                             [10] a QP is in the error state (see QP_ERR),
  *                             [31:16] CQ entries pending
  *   0x0024  STATUS_CLR    WO  bits 8 and 9 clear these flags
  *   0x0030-0x003C LOCAL_IP6[0..3] RW  IPv6 address, word k = bits [32k+31:32k]
@@ -41,8 +42,16 @@
  *   0x0050  PFC           RW  [0] enable, [3:1] priority (usually the VLAN PCP)
  *   0x0054  PFC_THRESH    RW  [15:0] XOFF level, [31:16] XON level, in bytes of
  *                             the 16 KB RoCE RX FIFO (default 8192 / 4096)
+ *   0x0058  RETRY_CFG     RW  retransmission. [3:0] attempts, then the QP fails;
+ *                             timeout in units of 256 clk cycles: [15:4] first three
+ *                             attempts, [31:16] later ones (default 12, 0.6 ms, 40 ms)
+ *   0x0080-0x009C QP_ERR[0..7] RO  one bit per QP: in the error state. Requests
+ *                             complete with an error and received packets are dropped
+ *                             until the QP context is written again.
  *
- *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT
+ *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT. Requests of this QP that are
+ *                             not finished complete with an error. State 5 puts the
+ *                             QP into the error state.
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
  *   0x0200-0x0218, 0x021C  SQ[0..6], SQ_COMMIT
  *   0x0240-0x024C, 0x0250  RQ[0..3], RQ_COMMIT: one buffer for an incoming SEND.
@@ -51,6 +60,9 @@
  *   0x0304  CQ_POP        RO  read pops one cqe_t (0 when empty):
  *                             [31:27] opcode, [26:11] QP, [10] error,
  *                             [9] received message, [0] always 1
+ *                             [8:1] with error, the reason: 1 request not supported,
+ *                             2 no answer, 3 refused by the other side, 4 QP failed
+ *                             earlier or stopped, 5 message longer than its buffer
  *   0x0308  CQ_LEN        RO  bytes received, of the entry popped last
  *
  *   0x0400 + 32*n  NEIGH[n]: +0x00..+0x0C IP words 0..3 (IPv4 in word 0),
@@ -88,6 +100,7 @@
  *     20 SENDs dropped, no receive buffer (the sender repeats them)
  *     21 packets dropped, request not supported by the engine
  *     22 received messages longer than their buffer
+ *     23 QPs that failed (not those stopped by software)
  */
 
 `resetall
@@ -115,6 +128,7 @@ module telconic_rdma_regs #(
     output telconic_pkg::neigh_t      neigh[NEIGH_N],
     output telconic_pkg::mr_t         mr[N_MR],
     output wire logic                 mr_enforce,
+    output telconic_pkg::retry_cfg_t  retry_cfg,
 
     /*
      * Interrupt: one-cycle pulse per CQ notification
@@ -157,6 +171,7 @@ module telconic_rdma_regs #(
      * Status
      */
     input  wire logic                 engine_present,
+    input  wire logic [2**telconic_pkg::CORE_QP_W-1:0] qp_err,
     input  wire logic                 stat_rx_roce_pkt,
     input  wire logic                 stat_rx_roce_overflow,
     input  wire logic                 stat_rx_roce_bad_frame,
@@ -180,7 +195,8 @@ module telconic_rdma_regs #(
     input  wire logic                 stat_rq_post_refused,
     input  wire logic                 stat_rq_no_buf,
     input  wire logic                 stat_rx_unsupported,
-    input  wire logic                 stat_rq_len_err
+    input  wire logic                 stat_rq_len_err,
+    input  wire logic                 stat_qp_failed
 );
 
 import telconic_pkg::*;
@@ -214,6 +230,8 @@ cc_cfg_t  cc_cfg_reg;
 logic [CC_W-1:0] cc_sel_reg = '0;
 logic     overflow_reg = 1'b0;
 logic     rq_refused_reg = 1'b0;
+retry_cfg_t retry_cfg_reg;
+logic     any_err_reg = 1'b0;
 
 logic [31:0] qp_ctx_stage_reg[QP_CTX_WORDS];
 logic [31:0] qp_conn_stage_reg[QP_CONN_WORDS];
@@ -247,6 +265,7 @@ for (genvar n = 0; n < N_MR; n++) begin : mr_out
 end
 
 assign mr_enforce = mr_enforce_reg;
+assign retry_cfg = retry_cfg_reg;
 assign cq_irq = cq_irq_reg;
 
 logic [QP_CTX_WORDS*32-1:0]  qp_ctx_flat;
@@ -324,7 +343,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 23;
+localparam int CNT_N = 24;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -350,6 +369,7 @@ always_comb begin
     ev_inc[20] = stat_rq_no_buf;
     ev_inc[21] = stat_rx_unsupported;
     ev_inc[22] = stat_rq_len_err;
+    ev_inc[23] = stat_qp_failed;
 end
 
 always_ff @(posedge clk) begin
@@ -431,6 +451,7 @@ always_ff @(posedge clk) begin
     if (sq_push_reg && !sq_fifo_s_ready) overflow_reg <= 1'b1;
     if (rq_push_reg && !rq_fifo_s_ready) overflow_reg <= 1'b1;
     if (stat_rq_post_refused) rq_refused_reg <= 1'b1;
+    any_err_reg <= |qp_err;
 
     // write
     wr_en_reg <= 1'b0;
@@ -481,6 +502,7 @@ always_ff @(posedge clk) begin
                 net_cfg_reg.pfc_xoff <= wdata[15:0];
                 net_cfg_reg.pfc_xon <= wdata[31:16];
             end
+            16'h0058: retry_cfg_reg <= retry_cfg_t'(wdata);
             16'h004C: begin
                 cq_irq_en_reg <= wdata[0];
                 if (wdata[1]) cq_irq_armed_reg <= 1'b1;
@@ -562,12 +584,13 @@ always_ff @(posedge clk) begin
             16'h0050: s_axil_rdata_reg <= {28'd0, net_cfg_reg.pfc_prio, net_cfg_reg.pfc_en};
             16'h0054: s_axil_rdata_reg <= {net_cfg_reg.pfc_xon, net_cfg_reg.pfc_xoff};
             16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
+            16'h0058: s_axil_rdata_reg <= retry_cfg_reg;
             16'h004C: s_axil_rdata_reg <= {30'd0, cq_irq_armed_reg, cq_irq_en_reg};
             16'h0010: s_axil_rdata_reg <= {30'd0, net_cfg_reg.ipv6_en, net_cfg_reg.ipv4_en};
             16'h0014: s_axil_rdata_reg <= net_cfg_reg.local_ip;
             16'h0018: s_axil_rdata_reg <= net_cfg_reg.local_mac[31:0];
             16'h001C: s_axil_rdata_reg <= {16'd0, net_cfg_reg.local_mac[47:32]};
-            16'h0020: s_axil_rdata_reg <= {16'(cq_count), 6'd0, rq_refused_reg, overflow_reg, 4'd0,
+            16'h0020: s_axil_rdata_reg <= {16'(cq_count), 5'd0, any_err_reg, rq_refused_reg, overflow_reg, 4'd0,
                                            rq_fifo_s_ready, sq_fifo_s_ready, qp_conn_fifo_s_ready, qp_ctx_fifo_s_ready};
             16'h0030: s_axil_rdata_reg <= net_cfg_reg.local_ip6[31:0];
             16'h0034: s_axil_rdata_reg <= net_cfg_reg.local_ip6[63:32];
@@ -632,6 +655,9 @@ always_ff @(posedge clk) begin
             if (raddr == 16'h0410 + 16'(32*n)) s_axil_rdata_reg <= neigh_reg[n].mac[31:0];
             if (raddr == 16'h0414 + 16'(32*n)) s_axil_rdata_reg <= {neigh_reg[n].valid, neigh_reg[n].v6, 14'd0, neigh_reg[n].mac[47:32]};
         end
+        for (int i = 0; i < 2**CORE_QP_W/32; i++) begin
+            if (raddr == 16'h0080 + 16'(4*i)) s_axil_rdata_reg <= qp_err[i*32 +: 32];
+        end
         for (int k = 0; k < CNT_N; k++) begin
             if (raddr == 16'h0800 + 16'(4*k)) s_axil_rdata_reg <= counter(k);
         end
@@ -680,6 +706,7 @@ always_ff @(posedge clk) begin
             neigh_reg[n].valid <= 1'b0;
         end
 
+        retry_cfg_reg <= '{attempts: 4'd12, time_first: 12'd611, time_later: 16'd39063};
         mr_enforce_reg <= 1'b0;
         cq_irq_en_reg <= 1'b0;
         cq_irq_armed_reg <= 1'b0;

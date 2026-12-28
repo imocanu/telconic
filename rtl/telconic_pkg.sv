@@ -90,11 +90,30 @@ package telconic_pkg;
         logic [31:0] len;          // recv: bytes received
         logic [4:0]  opcode;       // RoCE opcode reported by the engine
         logic [15:0] qpn;
-        logic        error;        // refused request, or message longer than its buffer
+        logic        error;        // request or message failed, see status
         logic        recv;         // incoming SEND, not a request of the SQ
-        logic [7:0]  rsvd;
+        logic [7:0]  status;       // with error: CQE_ST_*
         logic        last;
     } cqe_t;
+
+    // Why a request or a received message failed. The RoCE core uses the values
+    // 2 to 4 (hls/src/.../retransmitter.hpp).
+    localparam logic [7:0] CQE_ST_OK      = 8'd0;
+    localparam logic [7:0] CQE_ST_INVALID = 8'd1;   // request not supported
+    localparam logic [7:0] CQE_ST_RETRY   = 8'd2;   // the other side does not answer
+    localparam logic [7:0] CQE_ST_REMOTE  = 8'd3;   // the other side refused the request
+    localparam logic [7:0] CQE_ST_FLUSH   = 8'd4;   // the QP failed earlier, or was stopped
+    localparam logic [7:0] CQE_ST_LEN     = 8'd5;   // message longer than its buffer
+
+    // QPs of the RoCE core: 2**CORE_QP_W
+    localparam int CORE_QP_W = 8;
+
+    // Retransmission, in units of 256 clk cycles (about 1 us): register RETRY_CFG
+    typedef struct packed {
+        logic [15:0] time_later;   // timeout of the later attempts
+        logic [11:0] time_first;   // timeout of the first three attempts
+        logic [3:0]  attempts;     // then the QP fails
+    } retry_cfg_t;
 
     // Retransmission buffer command (RoCE stack 96-bit mem cmd)
     typedef struct packed {

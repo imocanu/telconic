@@ -44,7 +44,6 @@ const uint32_t RETH_SIZE = 128;
 const uint32_t AETH_SIZE = 32;
 const uint32_t IMMDT_SIZE = 32;
 
-const uint32_t RETRANS_RETRY_CNT = 12;
 const uint32_t RETRANS_S1 = 3;
 const uint32_t RETRANS_S2 = 3;
 const uint32_t RETRANS_S3 = 3;
@@ -245,10 +244,18 @@ struct ackMeta
     ap_uint<4> dst;
     ap_uint<2> strm;
     ap_uint<1> lst;
+	// telconic: err: the request failed. ctl: no request, but a new state of the
+	// QP: status (0: usable); lst: the QP context was written
+	ap_uint<1> err;
+	ap_uint<1> ctl;
+	ap_uint<3> status;
 
 	ackMeta() {}
-	ackMeta(ibOpCode op_code, ap_uint<16> qpn, ap_uint<1> host, ap_uint<4> dst, ap_uint<2> strm, ap_uint<1> lst)
-		: op_code(op_code), qpn(qpn), host(host), dst(dst), strm(strm),  lst(lst) {}
+	ackMeta(ibOpCode op_code, ap_uint<16> qpn, ap_uint<1> host, ap_uint<4> dst, ap_uint<2> strm, ap_uint<1> lst, ap_uint<1> err)
+		: op_code(op_code), qpn(qpn), host(host), dst(dst), strm(strm),  lst(lst), err(err), ctl(0), status(0) {}
+	// new state of a QP
+	ackMeta(ap_uint<16> qpn, ap_uint<3> status, ap_uint<1> lst)
+		: op_code(RC_ACK), qpn(qpn), host(0), dst(0), strm(0),  lst(lst), err(0), ctl(1), status(status) {}
 };
 
 /* Event */
@@ -624,5 +631,6 @@ void ib_transport_protocol(
 	ap_uint<32>& regInvalidPsnDropCount,
     ap_uint<32>& regRetransCount,
 	ap_uint<32>& regIbvCountRx,
-    ap_uint<32>& regIbvCountTx
+    ap_uint<32>& regIbvCountTx,
+	ap_uint<32> retryCfg
 );

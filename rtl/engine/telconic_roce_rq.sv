@@ -12,6 +12,7 @@
  *   - Requests that the core cannot handle are dropped: opcodes it does not
  *     know (they would stop it for good), QPs it does not have, SENDs without
  *     data.
+ *   - Everything for a QP in the error state is dropped.
  *   A buffer is reserved when the packet is the next one the core expects, so
  *   the expected PSN of every QP is followed here. Repeated packets and packets
  *   after a gap reserve nothing; the core drops them.
@@ -35,7 +36,7 @@ module telconic_roce_rq #(
     // buffers per QP: 2**DEPTH_W
     parameter int DEPTH_W = telconic_pkg::RQ_DEPTH_W,
     // QPs of the core: 2**CORE_QP_W
-    parameter int CORE_QP_W = 8,
+    parameter int CORE_QP_W = telconic_pkg::CORE_QP_W,
     parameter int PMTU_BYTES = telconic_pkg::PMTU_BYTES
 )
 (
@@ -46,6 +47,8 @@ module telconic_roce_rq #(
     input  telconic_pkg::qp_ctx_t   qp_ctx,
     input  wire logic               qp_ctx_valid,
     input  wire logic               qp_ctx_ready,
+    // QPs in the error state
+    input  wire logic [2**CORE_QP_W-1:0] qp_err,
 
     // buffers posted by software
     input  telconic_pkg::rq_wqe_t   s_rq,
@@ -142,6 +145,7 @@ logic [23:0] rx_psn_reg = '0;
 logic [23:0] rx_epsn_reg = '0;
 logic [23:0] rx_npkt_reg = '0;      // PSNs the request takes
 logic        rx_empty_reg = 1'b0;
+logic        rx_err_reg = 1'b0;       // QP in the error state
 
 logic no_buf_reg = 1'b0;
 logic unsupported_reg = 1'b0;
@@ -186,7 +190,7 @@ wire rx_bad = !rx_known || rx_qpn_reg[23:CORE_QP_W] != 0
         || (rx_send && (rx_empty_reg || !rx_has_rq));
 wire rx_next = !rx_response && rx_has_rq && rx_psn_reg == rx_epsn_reg;
 wire rx_no_buf = rx_start && rx_next && resv_ptr_reg[rx_qp] == post_ptr_reg[rx_qp];
-wire rx_accept = rx_state_reg == RX_CHECK && !rx_bad && !rx_no_buf;
+wire rx_accept = rx_state_reg == RX_CHECK && !rx_bad && !rx_err_reg && !rx_no_buf;
 
 assign m_axis_rx.tdata  = s_axis_rx.tdata;
 assign m_axis_rx.tkeep  = s_axis_rx.tkeep;
@@ -212,6 +216,7 @@ always_ff @(posedge clk) begin
                     ? 24'((33'(head_len) + 33'(PMTU_BYTES-1)) / PMTU_BYTES) : 24'd1;
             // UDP header, BTH and ICRC only
             rx_empty_reg <= head_ulen <= 16'd24;
+            rx_err_reg <= qp_err[head_qpn[CORE_QP_W-1:0]];
             if (s_axis_rx.tvalid) begin
                 rx_state_reg <= RX_CHECK;
             end
@@ -219,7 +224,7 @@ always_ff @(posedge clk) begin
         RX_CHECK: begin
             rx_state_reg <= rx_accept ? RX_PASS : RX_DROP;
             unsupported_reg <= rx_bad;
-            no_buf_reg <= !rx_bad && rx_no_buf;
+            no_buf_reg <= !rx_bad && !rx_err_reg && rx_no_buf;
         end
         default: begin
             if (s_axis_rx.tvalid && s_axis_rx.tready && s_axis_rx.tlast) begin
@@ -382,6 +387,7 @@ always_comb begin
     cqe.opcode = wr_op_reg;
     cqe.qpn = wr_req_reg.qpn;
     cqe.error = wr_err_reg;
+    cqe.status = wr_err_reg ? CQE_ST_LEN : CQE_ST_OK;
     cqe.recv = 1'b1;
     cqe.last = 1'b1;
 end

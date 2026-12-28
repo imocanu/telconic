@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: CERN-OHL-S-2.0
-// telconic: derived from taxi/src/ptp/rtl/taxi_ptp_td_leaf.sv (renamed). Original notices kept below.
+// telconic: derived from taxi/src/ptp/rtl/taxi_ptp_td_leaf.sv (renamed, modified). Original notices kept below.
 /*
 
 Copyright (c) 2023-2025 FPGA Ninja, LLC
@@ -595,7 +595,12 @@ logic ts_ns_diff_valid_reg = 1'b0, ts_ns_diff_valid_next;
 
 logic [TIME_ERR_INT_W-1:0] time_err_int_reg = '0, time_err_int_next;
 
-logic [1:0] ptp_ovf;
+// telconic: PI control takes two cycles for timing: add, then saturate
+logic [TIME_ERR_INT_W+2-1:0] time_err_sum_reg = '0, time_err_sum_next;
+logic [PERIOD_NS_W+FNS_W+2-1:0] period_sum_reg = '0, period_sum_next;
+logic time_err_int_min_reg = 1'b0;
+logic time_err_int_max_reg = 1'b0;
+logic pi_valid_reg = 1'b0;
 
 logic [FREQ_LOCK_W-1:0] freq_lock_count_reg = '0, freq_lock_count_next;
 logic freq_locked_reg = 1'b0, freq_locked_next;
@@ -666,6 +671,8 @@ always_comb begin
     ts_ns_diff_valid_next = 1'b0;
 
     time_err_int_next = time_err_int_reg;
+    time_err_sum_next = time_err_sum_reg;
+    period_sum_next = period_sum_reg;
 
     freq_lock_count_next = freq_lock_count_reg;
     freq_locked_next = freq_locked_reg;
@@ -868,40 +875,15 @@ always_comb begin
 
         // time integral of error
         case (gain_sel_reg)
-            1'b0: {ptp_ovf, time_err_int_next} = $signed({1'b0, time_err_int_reg}) + (TIME_ERR_INT_W+2)'($signed(ts_ns_diff_reg) / 2**4);
-            1'b1: {ptp_ovf, time_err_int_next} = $signed({1'b0, time_err_int_reg}) + (TIME_ERR_INT_W+2)'($signed(ts_ns_diff_reg) * 2**2);
+            1'b0: time_err_sum_next = $signed({1'b0, time_err_int_reg}) + (TIME_ERR_INT_W+2)'($signed(ts_ns_diff_reg) / 2**4);
+            1'b1: time_err_sum_next = $signed({1'b0, time_err_int_reg}) + (TIME_ERR_INT_W+2)'($signed(ts_ns_diff_reg) * 2**2);
         endcase
-
-        // saturate
-        if (ptp_ovf[1]) begin
-            // sign bit set indicating underflow across zero; saturate to zero
-            time_err_int_next = '0;
-        end else if (ptp_ovf[0]) begin
-            // sign bit clear but carry bit set indicating overflow; saturate to all 1
-            time_err_int_next = '1;
-        end
 
         // compute output
         case (gain_sel_reg)
-            1'b0: {ptp_ovf, period_ns_next} = $signed({1'b0, time_err_int_reg}) + ($signed(ts_ns_diff_reg) * 2**2);
-            1'b1: {ptp_ovf, period_ns_next} = $signed({1'b0, time_err_int_reg}) + ($signed(ts_ns_diff_reg) * 2**6);
+            1'b0: period_sum_next = $signed({1'b0, time_err_int_reg}) + ($signed(ts_ns_diff_reg) * 2**2);
+            1'b1: period_sum_next = $signed({1'b0, time_err_int_reg}) + ($signed(ts_ns_diff_reg) * 2**6);
         endcase
-
-        // saturate
-        if (ptp_ovf[1]) begin
-            // sign bit set indicating underflow across zero; saturate to zero
-            period_ns_next = '0;
-        end else if (ptp_ovf[0]) begin
-            // sign bit clear but carry bit set indicating overflow; saturate to all 1
-            period_ns_next = '1;
-        end
-
-        // adjust period if integrator is saturated
-        if (time_err_int_reg == 0) begin
-            period_ns_next = '0;
-        end else if (~time_err_int_reg == 0) begin
-            period_ns_next = '1;
-        end
 
         // locked status
         if (!freq_locked_reg) begin
@@ -919,6 +901,32 @@ always_comb begin
             end else begin
                 ptp_locked_next = 1'b0;
             end
+        end
+    end
+
+    // telconic: second cycle, saturate
+    if (pi_valid_reg) begin
+        time_err_int_next = time_err_sum_reg[TIME_ERR_INT_W-1:0];
+        if (time_err_sum_reg[TIME_ERR_INT_W+1]) begin
+            // sign bit set indicating underflow across zero; saturate to zero
+            time_err_int_next = '0;
+        end else if (time_err_sum_reg[TIME_ERR_INT_W]) begin
+            // sign bit clear but carry bit set indicating overflow; saturate to all 1
+            time_err_int_next = '1;
+        end
+
+        period_ns_next = period_sum_reg[PERIOD_NS_W+FNS_W-1:0];
+        if (period_sum_reg[PERIOD_NS_W+FNS_W+1]) begin
+            period_ns_next = '0;
+        end else if (period_sum_reg[PERIOD_NS_W+FNS_W]) begin
+            period_ns_next = '1;
+        end
+
+        // adjust period if integrator is saturated
+        if (time_err_int_min_reg) begin
+            period_ns_next = '0;
+        end else if (time_err_int_max_reg) begin
+            period_ns_next = '1;
         end
     end
 end
@@ -961,6 +969,11 @@ always_ff @(posedge clk) begin
     ts_ns_diff_valid_reg <= ts_ns_diff_valid_next;
 
     time_err_int_reg <= time_err_int_next;
+    time_err_sum_reg <= time_err_sum_next;
+    period_sum_reg <= period_sum_next;
+    time_err_int_min_reg <= time_err_int_reg == 0;
+    time_err_int_max_reg <= &time_err_int_reg;
+    pi_valid_reg <= ts_ns_diff_valid_reg;
 
     freq_lock_count_reg <= freq_lock_count_next;
     freq_locked_reg <= freq_locked_next;
@@ -997,6 +1010,7 @@ always_ff @(posedge clk) begin
         ts_tod_load_ts_reg <= '0;
 
         ts_ns_diff_valid_reg <= 1'b0;
+        pi_valid_reg <= 1'b0;
 
         time_err_int_reg <= '0;
 

@@ -38,7 +38,7 @@ xvlog --nolog -sv -d TELCONIC_ROCE_HLS -i "$root/rtl/engine/roce" "$root/rtl/tel
     "${src[@]}" "$here/tb_node.sv" "$here/tb_telconic_rdma.sv" >rtl.txt || { grep ERROR rtl.txt; exit 1; }
 xelab --nolog -L core --mt 8 --timescale 1ns/1ps -s tb tb_telconic_rdma >elab.txt || { grep ERROR elab.txt; exit 1; }
 # every part in its own directory, all at the same time; s: with link stalls
-parts=${PARTS:-0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0s 1s 2s 9s 10s 11s}
+parts=${PARTS:-0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 0s 1s 2s 9s 10s 11s 16s 18s 21s}
 for p in $parts; do
     args=(--testplusarg "part=${p%s}")
     if [ "$p" != "${p%s}" ]; then args+=(--testplusarg stall); fi

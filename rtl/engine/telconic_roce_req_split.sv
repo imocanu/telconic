@@ -85,6 +85,7 @@ always_comb begin
     m_err.opcode = req_reg.opcode;
     m_err.qpn = req_reg.qpn;
     m_err.error = 1'b1;
+    m_err.status = CQE_ST_INVALID;
     m_err.last = 1'b1;
 end
 

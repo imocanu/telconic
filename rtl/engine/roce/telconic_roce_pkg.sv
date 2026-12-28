@@ -415,7 +415,12 @@ package telconic_roce_pkg;
         logic [32-OPCODE_BITS-STRM_BITS-1-DEST_BITS-PID_BITS-DEST_BITS-1:0] rsrvd;
     } ack_t;
 
+    // telconic: err: the request failed. ctl: no request, but a new state of the QP
+    // (0: usable); last: the QP context was written
     typedef struct packed {
+        logic [2:0] status;
+        logic ctl;
+        logic err;
         ack_t ack;
         logic last;
     } dack_t;

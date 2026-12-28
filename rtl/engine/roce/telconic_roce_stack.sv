@@ -53,7 +53,16 @@ module telconic_roce_stack (
 
     // User command
     telconic_roce_metaintf.s                  s_rdma_sq,
-    telconic_roce_metaintf.m                  m_rdma_ack,
+    telconic_roce_metaintf.m                  m_rdma_ack,     // telconic: ack.rsrvd: CQE_ST_*
+
+    // telconic: error state of the QPs, see telconic_roce_flow
+    input  logic                s_ctx_start,
+    input  logic [7:0]          s_ctx_qpn,
+    output logic                ctx_busy,
+    output logic [255:0]        qp_err,
+    output logic                qp_failed,
+    output logic                rdma_sq_refused,
+    input  logic [31:0]         retry_cfg,
 
     // Memory
     telconic_roce_metaintf.m                  m_rdma_rd_req,
@@ -124,6 +133,9 @@ assign rdma_ack.data.ack.dest = ack_meta_data[32+RDMA_QPN_BITS+1+:DEST_BITS];
 assign rdma_ack.data.ack.strm = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+:STRM_BITS];
 assign rdma_ack.data.ack.rsrvd = 0;
 assign rdma_ack.data.last = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+:1];
+assign rdma_ack.data.err  = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+1+:1];
+assign rdma_ack.data.ctl  = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+2+:1];
+assign rdma_ack.data.status = ack_meta_data[32+RDMA_QPN_BITS+1+DEST_BITS+STRM_BITS+3+:3];
 
 telconic_roce_flow inst_rdma_flow (
     .aclk(nclk),
@@ -131,7 +143,13 @@ telconic_roce_flow inst_rdma_flow (
     .s_req(s_rdma_sq),
     .m_req(rdma_sq),
     .s_ack(rdma_ack),
-    .m_ack(m_rdma_ack)
+    .m_ack(m_rdma_ack),
+    .s_ctx_start(s_ctx_start),
+    .s_ctx_qpn(s_ctx_qpn),
+    .ctx_busy(ctx_busy),
+    .qp_err(qp_err),
+    .qp_failed(qp_failed),
+    .req_refused(rdma_sq_refused)
 );
 
 ///////////////////////////////////////////////////////////////////////////
@@ -453,7 +471,9 @@ telconic_rocev2_ip rocev2_inst(
     .regInvalidPsnDropCount(psn_drop_pkg_count_data),
     .regInvalidPsnDropCount_ap_vld(psn_drop_pkg_count_valid),
     .regRetransCount(retrans_count_data),
-    .regRetransCount_ap_vld(retrans_count_valid)
+    .regRetransCount_ap_vld(retrans_count_valid),
+
+    .retryCfg(retry_cfg)
     
 `else
 
@@ -529,7 +549,9 @@ telconic_rocev2_ip rocev2_inst(
     .regInvalidPsnDropCount_V(psn_drop_pkg_count_data),
     .regInvalidPsnDropCount_V_ap_vld(psn_drop_pkg_count_valid),
     .regRetransCount_V(retrans_count_data),
-    .regRetransCount_V_ap_vld(retrans_count_valid)
+    .regRetransCount_V_ap_vld(retrans_count_valid),
+
+    .retryCfg_V(retry_cfg)
 
 `endif
 );
