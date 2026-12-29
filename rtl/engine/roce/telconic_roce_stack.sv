@@ -224,8 +224,9 @@ telconic_roce_axi4s #(.AXI4S_DATA_BITS(AXI_NET_BITS)) axis_rdma_rd (.aclk(nclk),
 
 // RD
 assign rdma_rd_req.data.opcode            = rd_cmd_data[0+:OPCODE_BITS];
-assign rdma_rd_req.data.rsrvd             = 0;
-assign rdma_rd_req.data.sid               = 0;
+// telconic: host writes that must be done before a READ response is read
+assign {rdma_rd_req.data.rsrvd, rdma_rd_req.data.sid} =
+    rd_cmd_data[32+RDMA_QPN_BITS+1+VADDR_BITS+DEST_BITS+STRM_BITS+LEN_BITS+2+OFFS_BITS+:telconic_pkg::WR_CNT_W];
 
 assign rdma_rd_req.data.pid               = rd_cmd_data[32+:PID_BITS];
 assign rdma_rd_req.data.vfid              = rd_cmd_data[32+PID_BITS+:DEST_BITS];

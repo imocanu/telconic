@@ -231,7 +231,7 @@ package telconic_roce_pkg;
     localparam integer RDMA_ACK_SYNDROME_BITS = 8;
     localparam integer RDMA_ACK_PSN_BITS = 24;
     localparam integer RDMA_ACK_MSN_BITS = 24;
-    localparam integer RDMA_BASE_REQ_BITS = 144;
+    localparam integer RDMA_BASE_REQ_BITS = 168;
     localparam integer RDMA_VADDR_BITS = 64;
     localparam integer RDMA_LEN_BITS = 32;
     localparam integer RDMA_REQ_BITS = 248;

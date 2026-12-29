@@ -115,7 +115,7 @@ logic     cq_valid, cq_ready;
 cqe_t     eng_cq;
 logic     eng_cq_valid, eng_cq_ready;
 
-logic [15:0] wr_req_cnt, wr_done_cnt;
+logic [WR_CNT_W-1:0] wr_req_cnt, wr_done_cnt;
 
 cc_cfg_t  cc_cfg;
 
@@ -232,6 +232,7 @@ always_comb begin
     fetch_job_in.no_buf = 1'b0;
     fetch_job_in.dma = 1'b1;
     fetch_job_in.rd_done = 1'b0;
+    fetch_job_in.fence = '0;
 end
 
 wire [$bits(mem_req_t)-1:0] fetch_fifo_m_data;
@@ -294,9 +295,9 @@ logic     wr_job_raw_ready;
 
 // Write requests from the engine so far, including one that is waiting. The
 // data follows its request, so this is ahead of what the DMA client has seen.
-logic [15:0] wr_req_cnt_reg = '0;
+logic [WR_CNT_W-1:0] wr_req_cnt_reg = '0;
 
-assign wr_req_cnt = wr_req_cnt_reg + 16'(wr_job_raw_valid);
+assign wr_req_cnt = wr_req_cnt_reg + WR_CNT_W'(wr_job_raw_valid);
 
 always_ff @(posedge clk) begin
     if (wr_job_raw_valid && wr_job_raw_ready) begin
@@ -332,32 +333,16 @@ mr_wr_inst (
 );
 
 // ---------------------------------------------------------------------------
-// Read job arbitration: READ responses first, then SQ payload
-// The selection can change in any cycle until rd_job_ready, so the DMA client
-// must capture a job in the same cycle it accepts it.
+// Read jobs: SQ payload [0] and READ responses [1]
 // ---------------------------------------------------------------------------
 
-mem_req_t rd_job;
-logic     rd_job_dest;
-logic     rd_job_discard;
-logic     rd_job_valid;
-wire      rd_job_ready;
+mem_req_t   rd_job[2];
+wire  [1:0] rd_job_ready;
 
-always_comb begin
-    if (eng_rd_req_valid) begin
-        rd_job = eng_rd_req;
-        rd_job_dest = 1'b1;
-        rd_job_discard = eng_rd_req_discard;
-    end else begin
-        rd_job = mem_req_t'(fetch_fifo_m_data);
-        rd_job_dest = 1'b0;
-        rd_job_discard = 1'b0;
-    end
-    rd_job_valid = eng_rd_req_valid || fetch_fifo_m_valid;
-
-    eng_rd_req_ready = rd_job_ready && eng_rd_req_valid;
-    fetch_fifo_m_ready = rd_job_ready && !eng_rd_req_valid;
-end
+assign rd_job[0] = mem_req_t'(fetch_fifo_m_data);
+assign rd_job[1] = eng_rd_req;
+assign fetch_fifo_m_ready = rd_job_ready[0];
+assign eng_rd_req_ready = rd_job_ready[1];
 
 // ---------------------------------------------------------------------------
 // DMA client
@@ -365,7 +350,9 @@ end
 
 telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1)) axis_sq_data(), axis_rd_rsp(), axis_wr();
 
-telconic_dma_client
+telconic_dma_client #(
+    .CNT_W(WR_CNT_W)
+)
 dma_client_inst (
     .clk(clk),
     .rst(rst),
@@ -378,9 +365,8 @@ dma_client_inst (
     .dma_ram_rd(dma_ram_rd),
 
     .s_rd_job(rd_job),
-    .s_rd_job_dest(rd_job_dest),
-    .s_rd_job_discard(rd_job_discard),
-    .s_rd_job_valid(rd_job_valid),
+    .s_rd_job_discard({eng_rd_req_discard, 1'b0}),
+    .s_rd_job_valid({eng_rd_req_valid, fetch_fifo_m_valid}),
     .s_rd_job_ready(rd_job_ready),
     .m_axis_rd_sq(axis_sq_data),
     .m_axis_rd_rsp(axis_rd_rsp),
@@ -391,7 +377,6 @@ dma_client_inst (
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
 
-    .wr_req_cnt(wr_req_cnt),
     .wr_done_cnt(wr_done_cnt),
 
     .stat_rd_err(stat_dma_rd_err),
@@ -403,7 +388,9 @@ dma_client_inst (
 // Completions wait until the payload received before them is in host memory
 // ---------------------------------------------------------------------------
 
-telconic_cq_fence
+telconic_cq_fence #(
+    .CNT_W(WR_CNT_W)
+)
 cq_fence_inst (
     .clk(clk),
     .rst(rst),

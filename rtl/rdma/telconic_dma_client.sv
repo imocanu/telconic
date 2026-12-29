@@ -21,11 +21,13 @@
  *
  * Up to RD_SLOTS / WR_SLOTS chunks are in flight, each in its own slot of the
  * staging RAM. Host reads may finish in any order; data is streamed in job
- * order. Host writes are issued in job order, and the PCIe DMA engine keeps
+ * order, separately for each dest: data of one that the engine does not take yet
+ * never holds up the other. Host writes are issued in job order, and the PCIe DMA engine keeps
  * that order.
  *
  * Ordering between the paths: a READ response (dest 1) is fetched only after
- * the packets the engine announced before it (wr_req_cnt) are in host memory.
+ * the packets the engine received before it are in host memory. The engine
+ * counts them (fence in the job).
  * telconic_cq_fence does the same for completions.
  *
  * Addresses are DMA (bus) addresses; software must use pinned, physically
@@ -38,10 +40,10 @@
 
 module telconic_dma_client #(
     parameter int CHUNK_BYTES = telconic_pkg::CHUNK_BYTES,
-    // chunks in flight (powers of 2)
+    // chunks in flight (powers of 2); RD_SLOTS each for SQ payload and READ responses
     parameter int RD_SLOTS = 8,
     parameter int WR_SLOTS = 8,
-    parameter int CNT_W = 16
+    parameter int CNT_W = telconic_pkg::WR_CNT_W
 )
 (
     input  wire logic               clk,
@@ -60,11 +62,11 @@ module telconic_dma_client #(
     /*
      * Read jobs and data
      */
-    input  telconic_pkg::mem_req_t  s_rd_job,
-    input  wire logic               s_rd_job_dest,
-    input  wire logic               s_rd_job_discard,
-    input  wire logic               s_rd_job_valid,
-    output wire logic               s_rd_job_ready,
+    // [0]: SQ payload, [1]: READ response
+    input  telconic_pkg::mem_req_t  s_rd_job[2],
+    input  wire logic [1:0]         s_rd_job_discard,
+    input  wire logic [1:0]         s_rd_job_valid,
+    output wire logic [1:0]         s_rd_job_ready,
     telconic_axis_if.src                m_axis_rd_sq,
     telconic_axis_if.src                m_axis_rd_rsp,
 
@@ -78,10 +80,9 @@ module telconic_dma_client #(
     telconic_axis_if.snk                s_axis_wr,
 
     /*
-     * Write jobs requested by the engine / finished (written to host memory or
-     * discarded) so far; both counts wrap
+     * Write jobs finished (written to host memory or discarded) so far; the count
+     * wraps
      */
-    input  wire logic [CNT_W-1:0]   wr_req_cnt,
     output wire logic [CNT_W-1:0]   wr_done_cnt,
 
     /*
@@ -108,11 +109,11 @@ if (CHUNK_BYTES >= 2**LOCAL_LEN_W || 2**CL_CHUNK != CHUNK_BYTES)
 if (RD_SLOTS < 2 || 2**RD_AW != RD_SLOTS || WR_SLOTS < 2 || 2**WR_AW != WR_SLOTS)
     $fatal(0, "Error: RD_SLOTS and WR_SLOTS must be powers of 2 (instance %m)");
 
-if (RD_AW+CL_CHUNK > RAM_ADDR_W || RD_AW+CL_CHUNK > dma_rd_desc_req.DST_ADDR_W
+if (RD_AW+1+CL_CHUNK > RAM_ADDR_W || RD_AW+1+CL_CHUNK > dma_rd_desc_req.DST_ADDR_W
         || WR_AW+CL_CHUNK > RAM_ADDR_W || WR_AW+CL_CHUNK > dma_wr_desc_req.SRC_ADDR_W)
     $fatal(0, "Error: RAM address width not sufficient for the slots (instance %m)");
 
-if (dma_rd_desc_req.TAG_W < RD_AW || dma_wr_desc_req.TAG_W < WR_AW)
+if (dma_rd_desc_req.TAG_W < RD_AW+1 || dma_wr_desc_req.TAG_W < WR_AW)
     $fatal(0, "Error: DMA tag width not sufficient for the slots (instance %m)");
 
 if (CNT_W < WR_AW+2)
@@ -150,48 +151,53 @@ telconic_axis_if #(
     .USER_W(1)
 ) src_data();
 
-typedef enum logic [1:0] {
-    RD_IDLE,
-    RD_FENCE,
-    RD_ISSUE
-} rd_state_t;
-
-rd_state_t rd_state_reg = RD_IDLE;
-
-logic [63:0]      rd_addr_reg = '0;
-logic [31:0]      rd_rem_reg = '0;
-logic             rd_dest_reg = 1'b0;
-logic             rd_discard_reg = 1'b0;
+// One job, slot ring and output FIFO per destination (d: 0 = SQ payload, 1 = READ
+// response). Neither may wait for the other: the engine takes the data in the
+// order of its packets, not in the order of the jobs.
+logic [1:0]       rd_busy_reg = '0;
+logic [63:0]      rd_addr_reg[2] = '{default: '0};
+logic [31:0]      rd_rem_reg[2] = '{default: '0};
+logic [1:0]       rd_discard_reg = '0;
 logic [CNT_W-1:0] rd_fence_reg = '0;
+logic [1:0]       rd_go_reg = '0;       // earlier writes are done
 logic             rd_err_reg = 1'b0;
 
 // slot ring pointers, in the order a chunk passes them
-logic [RD_AW:0] rd_start_ptr_reg = '0;  // host read issued (or zero chunk)
-logic [RD_AW:0] rd_stream_ptr_reg = '0; // streaming started
-logic [RD_AW:0] rd_finish_ptr_reg = '0; // read out of the RAM, slot free
+logic [RD_AW:0] rd_start_ptr_reg[2] = '{default: '0};  // host read issued (or zero chunk)
+logic [RD_AW:0] rd_stream_ptr_reg[2] = '{default: '0}; // streaming started
+logic [RD_AW:0] rd_finish_ptr_reg[2] = '{default: '0}; // read out of the RAM, slot free
 
-wire [RD_AW-1:0] rd_start_idx = rd_start_ptr_reg[RD_AW-1:0];
-wire [RD_AW-1:0] rd_stream_idx = rd_stream_ptr_reg[RD_AW-1:0];
-wire             rd_slot_avail = (rd_start_ptr_reg ^ rd_finish_ptr_reg) != {1'b1, {RD_AW{1'b0}}};
+logic [2*RD_SLOTS-1:0]  rd_slot_valid_reg = '0;
+logic [2*RD_SLOTS-1:0]  rd_slot_zero_reg = '0;
+logic [LOCAL_LEN_W-1:0] rd_slot_len_reg[2*RD_SLOTS] = '{default: '0};
 
-logic [RD_SLOTS-1:0]    rd_slot_valid_reg = '0;
-logic [RD_SLOTS-1:0]    rd_slot_dest_reg = '0;
-logic [RD_SLOTS-1:0]    rd_slot_zero_reg = '0;
-logic [LOCAL_LEN_W-1:0] rd_slot_len_reg[RD_SLOTS] = '{default: '0};
+// chunks in the output FIFOs or on the way there
+localparam int RD_FIFO_CHUNKS = 512*NET_BYTES/CHUNK_BYTES;
+logic [$clog2(RD_FIFO_CHUNKS):0] rd_fifo_cnt_reg[2] = '{default: '0};
+wire [1:0] rd_fifo_out;
 
-wire [31:0] rd_chunk = rd_rem_reg > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : rd_rem_reg;
+// the two take turns
+logic rd_turn_reg = 1'b0;
+
+wire [RD_AW:0] rd_start_idx = {rd_turn_reg, rd_start_ptr_reg[rd_turn_reg][RD_AW-1:0]};
+wire [RD_AW:0] rd_stream_idx = {rd_turn_reg, rd_stream_ptr_reg[rd_turn_reg][RD_AW-1:0]};
+wire           rd_slot_avail = (rd_start_ptr_reg[rd_turn_reg] ^ rd_finish_ptr_reg[rd_turn_reg]) != {1'b1, {RD_AW{1'b0}}};
+wire           rd_fifo_avail = rd_fifo_cnt_reg[rd_turn_reg] != ($clog2(RD_FIFO_CHUNKS)+1)'(RD_FIFO_CHUNKS);
+
+wire [31:0] rd_rem = rd_rem_reg[rd_turn_reg];
+wire [31:0] rd_chunk = rd_rem > 32'(CHUNK_BYTES) ? 32'(CHUNK_BYTES) : rd_rem;
 
 // writes received before the job that are not yet in host memory (MSB set)
 wire [CNT_W-1:0] rd_fence_diff = wr_done_cnt - rd_fence_reg;
 
-// A job is accepted in the cycle it is captured: the job source is an arbiter
-// that may select another job in any cycle, so a later ready could accept a
-// different job than the captured one.
-assign s_rd_job_ready = rd_state_reg == RD_IDLE;
+wire rd_stream_start = rd_slot_valid_reg[rd_stream_idx] && rd_fifo_avail && (!src_desc.req_valid || src_desc.req_ready);
+
+assign s_rd_job_ready = ~rd_busy_reg;
 assign stat_rd_err = rd_err_reg;
 
 always_ff @(posedge clk) begin
     rd_err_reg <= 1'b0;
+    rd_turn_reg <= !rd_turn_reg;
 
     dma_rd_desc_req.req_src_sel <= '0;
     dma_rd_desc_req.req_src_asid <= '0;
@@ -211,83 +217,82 @@ always_ff @(posedge clk) begin
     src_desc.req_dst_asid <= '0;
     src_desc.req_imm <= '0;
     src_desc.req_imm_en <= 1'b0;
-    src_desc.req_tag <= '0;
     src_desc.req_id <= '0;
     src_desc.req_valid <= src_desc.req_valid && !src_desc.req_ready;
 
-    case (rd_state_reg)
-        RD_IDLE: begin
-            if (s_rd_job_valid) begin
-                rd_addr_reg <= s_rd_job.addr;
-                rd_rem_reg <= s_rd_job.len;
-                rd_dest_reg <= s_rd_job_dest;
-                rd_discard_reg <= s_rd_job_discard;
-                rd_fence_reg <= wr_req_cnt;
+    rd_go_reg[0] <= rd_busy_reg[0];
+    rd_go_reg[1] <= rd_busy_reg[1] && (rd_discard_reg[1] || !rd_fence_diff[CNT_W-1]);
 
-                if (s_rd_job.len != 0) begin
-                    rd_state_reg <= s_rd_job_dest && !s_rd_job_discard ? RD_FENCE : RD_ISSUE;
-                end
-            end
+    for (int d = 0; d < 2; d++) begin
+        if (!rd_busy_reg[d]) begin
+            rd_addr_reg[d] <= s_rd_job[d].addr;
+            rd_rem_reg[d] <= s_rd_job[d].len;
+            rd_discard_reg[d] <= s_rd_job_discard[d];
+            rd_busy_reg[d] <= s_rd_job_valid[d] && s_rd_job[d].len != 0;
         end
-        RD_FENCE: begin
-            if (!rd_fence_diff[CNT_W-1]) begin
-                rd_state_reg <= RD_ISSUE;
-            end
-        end
-        RD_ISSUE: begin
-            // one slot per chunk; discarded jobs do not read host memory
-            if (rd_slot_avail && (!dma_rd_desc_req.req_valid || dma_rd_desc_req.req_ready)) begin
-                dma_rd_desc_req.req_src_addr <= rd_addr_reg;
-                dma_rd_desc_req.req_dst_addr <= {rd_start_idx, {CL_CHUNK{1'b0}}};
-                dma_rd_desc_req.req_len <= HOST_LEN_W'(rd_chunk);
-                dma_rd_desc_req.req_tag <= rd_start_idx;
-                dma_rd_desc_req.req_valid <= !rd_discard_reg;
+    end
+    if (!rd_busy_reg[1]) begin
+        rd_fence_reg <= CNT_W'(s_rd_job[1].fence);
+    end
 
-                rd_slot_valid_reg[rd_start_idx] <= rd_discard_reg;
-                rd_slot_zero_reg[rd_start_idx] <= rd_discard_reg;
-                rd_slot_dest_reg[rd_start_idx] <= rd_dest_reg;
-                rd_slot_len_reg[rd_start_idx] <= LOCAL_LEN_W'(rd_chunk);
-                rd_start_ptr_reg <= rd_start_ptr_reg + 1;
+    // one slot per chunk; discarded jobs do not read host memory
+    if (rd_busy_reg[rd_turn_reg] && rd_go_reg[rd_turn_reg] && rd_slot_avail
+            && (!dma_rd_desc_req.req_valid || dma_rd_desc_req.req_ready)) begin
+        dma_rd_desc_req.req_src_addr <= rd_addr_reg[rd_turn_reg];
+        dma_rd_desc_req.req_dst_addr <= {rd_start_idx, {CL_CHUNK{1'b0}}};
+        dma_rd_desc_req.req_len <= HOST_LEN_W'(rd_chunk);
+        dma_rd_desc_req.req_tag <= rd_start_idx;
+        dma_rd_desc_req.req_valid <= !rd_discard_reg[rd_turn_reg];
 
-                rd_addr_reg <= rd_addr_reg + 64'(rd_chunk);
-                rd_rem_reg <= rd_rem_reg - rd_chunk;
-                if (rd_rem_reg == rd_chunk) begin
-                    rd_state_reg <= RD_IDLE;
-                end
-            end
+        rd_slot_valid_reg[rd_start_idx] <= rd_discard_reg[rd_turn_reg];
+        rd_slot_zero_reg[rd_start_idx] <= rd_discard_reg[rd_turn_reg];
+        rd_slot_len_reg[rd_start_idx] <= LOCAL_LEN_W'(rd_chunk);
+        rd_start_ptr_reg[rd_turn_reg] <= rd_start_ptr_reg[rd_turn_reg] + 1;
+
+        rd_addr_reg[rd_turn_reg] <= rd_addr_reg[rd_turn_reg] + 64'(rd_chunk);
+        rd_rem_reg[rd_turn_reg] <= rd_rem - rd_chunk;
+        if (rd_rem == rd_chunk) begin
+            rd_busy_reg[rd_turn_reg] <= 1'b0;
+            rd_go_reg[rd_turn_reg] <= 1'b0;
         end
-        default: begin
-            rd_state_reg <= RD_IDLE;
-        end
-    endcase
+    end
 
     // stream chunks out of the staging RAM in order (also on error, so the
-    // engine never waits for missing data)
-    if (rd_slot_valid_reg[rd_stream_idx] && (!src_desc.req_valid || src_desc.req_ready)) begin
+    // engine never waits for missing data), if the FIFO has room for all of it
+    if (rd_stream_start) begin
         src_desc.req_src_addr <= RAM_ADDR_W'({rd_stream_idx, {CL_CHUNK{1'b0}}});
         src_desc.req_len <= rd_slot_len_reg[rd_stream_idx];
-        src_desc.req_dest <= rd_slot_dest_reg[rd_stream_idx];
+        src_desc.req_tag <= rd_turn_reg;
+        src_desc.req_dest <= rd_turn_reg;
         src_desc.req_user <= rd_slot_zero_reg[rd_stream_idx];
         src_desc.req_valid <= 1'b1;
 
         rd_slot_valid_reg[rd_stream_idx] <= 1'b0;
-        rd_stream_ptr_reg <= rd_stream_ptr_reg + 1;
+        rd_stream_ptr_reg[rd_turn_reg] <= rd_stream_ptr_reg[rd_turn_reg] + 1;
+    end
+
+    for (int d = 0; d < 2; d++) begin
+        rd_fifo_cnt_reg[d] <= rd_fifo_cnt_reg[d]
+                + ($clog2(RD_FIFO_CHUNKS)+1)'(rd_stream_start && rd_turn_reg == 1'(d))
+                - ($clog2(RD_FIFO_CHUNKS)+1)'(rd_fifo_out[d]);
     end
 
     if (dma_rd_desc_sts.sts_valid) begin
-        rd_slot_valid_reg[dma_rd_desc_sts.sts_tag[RD_AW-1:0]] <= 1'b1;
+        rd_slot_valid_reg[dma_rd_desc_sts.sts_tag[RD_AW:0]] <= 1'b1;
         rd_err_reg <= dma_rd_desc_sts.sts_error != 0;
     end
 
     if (src_desc.sts_valid) begin
-        rd_finish_ptr_reg <= rd_finish_ptr_reg + 1;
+        rd_finish_ptr_reg[src_desc.sts_tag[0]] <= rd_finish_ptr_reg[src_desc.sts_tag[0]] + 1;
     end
 
     if (rst) begin
-        rd_state_reg <= RD_IDLE;
-        rd_start_ptr_reg <= '0;
-        rd_stream_ptr_reg <= '0;
-        rd_finish_ptr_reg <= '0;
+        rd_busy_reg <= '0;
+        rd_go_reg <= '0;
+        rd_start_ptr_reg <= '{default: '0};
+        rd_stream_ptr_reg <= '{default: '0};
+        rd_finish_ptr_reg <= '{default: '0};
+        rd_fifo_cnt_reg <= '{default: '0};
         rd_slot_valid_reg <= '0;
         rd_err_reg <= 1'b0;
         dma_rd_desc_req.req_valid <= 1'b0;
@@ -303,7 +308,7 @@ telconic_dma_ram_if #(
 ) rd_ram_local();
 
 telconic_dma_psdpram #(
-    .SIZE(RD_SLOTS*CHUNK_BYTES),
+    .SIZE(2*RD_SLOTS*CHUNK_BYTES),
     .PIPELINE(2)
 )
 rd_ram_inst (
@@ -331,26 +336,53 @@ wire                 rd_tlast  = src_data.tlast;
 wire                 rd_tvalid = src_data.tvalid;
 wire                 rd_tdest  = src_data.tdest[0];
 
-assign src_data.tready = rd_tdest ? m_axis_rd_rsp.tready : m_axis_rd_sq.tready;
+// demux by tdest: 0 = SQ payload, 1 = READ response. The FIFOs always have room.
+wire [1:0] rd_fifo_ready;
 
-// demux by tdest: 0 = SQ payload, 1 = READ response
-assign m_axis_rd_sq.tdata  = rd_tdata;
-assign m_axis_rd_sq.tkeep  = rd_tkeep;
-assign m_axis_rd_sq.tstrb  = rd_tkeep;
+assign src_data.tready = rd_fifo_ready[rd_tdest];
+
+telconic_axis_if #(.DATA_W(NET_W), .KEEP_EN(1), .LAST_EN(1)) rd_out[2]();
+
+for (genvar d = 0; d < 2; d++) begin : rd_fifo
+    telconic_sync_fifo #(
+        .WIDTH(1+NET_BYTES+NET_W),
+        .DEPTH(512),
+        .RAM_STYLE("block")
+    )
+    fifo_inst (
+        .clk(clk),
+        .rst(rst),
+        .s_data({rd_tlast, rd_tkeep, rd_tdata}),
+        .s_valid(rd_tvalid && rd_tdest == 1'(d)),
+        .s_ready(rd_fifo_ready[d]),
+        .m_data({rd_out[d].tlast, rd_out[d].tkeep, rd_out[d].tdata}),
+        .m_valid(rd_out[d].tvalid),
+        .m_ready(rd_out[d].tready),
+        .count()
+    );
+
+    assign rd_fifo_out[d] = rd_out[d].tvalid && rd_out[d].tready && rd_out[d].tlast;
+end
+
+assign m_axis_rd_sq.tdata  = rd_out[0].tdata;
+assign m_axis_rd_sq.tkeep  = rd_out[0].tkeep;
+assign m_axis_rd_sq.tstrb  = rd_out[0].tkeep;
 assign m_axis_rd_sq.tid    = '0;
 assign m_axis_rd_sq.tdest  = '0;
 assign m_axis_rd_sq.tuser  = '0;
-assign m_axis_rd_sq.tlast  = rd_tlast;
-assign m_axis_rd_sq.tvalid = rd_tvalid && !rd_tdest;
+assign m_axis_rd_sq.tlast  = rd_out[0].tlast;
+assign m_axis_rd_sq.tvalid = rd_out[0].tvalid;
+assign rd_out[0].tready = m_axis_rd_sq.tready;
 
-assign m_axis_rd_rsp.tdata  = rd_tdata;
-assign m_axis_rd_rsp.tkeep  = rd_tkeep;
-assign m_axis_rd_rsp.tstrb  = rd_tkeep;
+assign m_axis_rd_rsp.tdata  = rd_out[1].tdata;
+assign m_axis_rd_rsp.tkeep  = rd_out[1].tkeep;
+assign m_axis_rd_rsp.tstrb  = rd_out[1].tkeep;
 assign m_axis_rd_rsp.tid    = '0;
 assign m_axis_rd_rsp.tdest  = '0;
 assign m_axis_rd_rsp.tuser  = '0;
-assign m_axis_rd_rsp.tlast  = rd_tlast;
-assign m_axis_rd_rsp.tvalid = rd_tvalid && rd_tdest;
+assign m_axis_rd_rsp.tlast  = rd_out[1].tlast;
+assign m_axis_rd_rsp.tvalid = rd_out[1].tvalid;
+assign rd_out[1].tready = m_axis_rd_rsp.tready;
 
 // ===========================================================================
 // Write path

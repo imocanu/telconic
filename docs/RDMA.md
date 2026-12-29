@@ -135,6 +135,37 @@ New registers:
 | 4 | the QP failed earlier, or software stopped it |
 | 5 | received message longer than its buffer |
 
+### Step 6: READs together with other requests
+
+Step 5 (`r_key` check) comes later; the functional steps go first.
+
+Before this step, READs on a busy connection were not reliable. Two of the problems showed up
+without a single lost packet:
+
+- **ACKs overtook READ data.** The core sent the ACK of a WRITE before the data of an earlier
+  READ. The other side then dropped that data and the READ hung. ACKs now stay behind it.
+- **Sending and answering READs at the same time could stop the card.** Data for outgoing
+  WRITEs blocked the data of READ responses, which had to go first. The two now have their own
+  buffers in `telconic_dma_client`.
+- **Data could go to the wrong place.** Incoming WRITEs and READ responses of one QP shared an
+  address entry, and the core chose the order of packets and of their data separately. Every
+  READ packet now gets its address from the list of open requests, and there is one order for
+  packets and data.
+
+New behaviour:
+
+- A lost READ is sent again as soon as an answer to something behind it arrives, without
+  waiting for the timeout. WRITEs and SENDs that the other side already has are not repeated.
+- Only progress restarts the timeout. A READ whose data never arrives therefore fails, also if
+  other requests of the QP are acknowledged.
+- A READ returns the data of all WRITEs and SENDs before it. The core counts its host writes
+  and passes the count with each READ; host memory is read only when they are done. Before,
+  this depended on timing. No test showed old data, before or after the change.
+
+Result on the AS02MC04 after place and route: 72% of the LUTs, timing met with a margin of
+0.025 ns.
+VCU118, synthesis only: 10% of the LUTs, estimated margin 0.584 ns.
+
 ## Using it from software
 
 1. Set the local address, the neighbor entry and, if wanted, the memory regions.
@@ -175,7 +206,12 @@ core. It takes about two minutes. Every packet on the link is checked, including
 | 17, 18 | lost ACK between others; answers later than the timeout |
 | 19 | request refused by the other side |
 | 20 | QP stopped, or set up again, with requests in flight |
-| 21, 22 | READ that stops halfway; lost READ in front of an acknowledged WRITE |
+| 21 | READ that stops halfway |
+| 22 | lost READs in front of acknowledged WRITEs |
+| 23, 27 | READ of data just written, with slow host memory |
+| 24 | READs and WRITEs mixed, nothing lost: nothing may be repeated |
+| 25 | READ and WRITE in opposite directions on one QP |
+| 26 | READ data never arrives, WRITEs are acknowledged |
 | `s` after the number | the same with random stalls on the link |
 
 `tb/cc/run.sh` tests the transmit pacer on its own: rates, order and content of the packets.
@@ -190,10 +226,7 @@ Nothing has run on a real card yet.
   attempts, about 40 ms for the later ones.
 - With the default settings a QP fails after about 0.4 seconds without an answer. If more
   than 16 of its packets are waiting, requests for other QPs wait behind them until then.
-- If the answer to a READ is lost and a later WRITE or SEND of the same QP is acknowledged, the
-  READ cannot be repeated and the QP fails. Software can avoid this by waiting for the READ.
-  Planned together with step 6.
-- A READ that directly follows a WRITE to the same remote address may return the old data.
+- ACKs wait behind READ data for all QPs, so long READs delay the completion of WRITEs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - The remote key (`r_key`) of incoming requests is not checked. Any connected host can use
   every memory region, and any host address while the regions are off (`MR_CTRL` = 0).
@@ -204,12 +237,11 @@ RTL, in the suggested order:
 
 | Step | Why |
 |---|---|
-| 5. Check `r_key` and give memory regions a protection domain | Needed before untrusted hosts can connect. |
-| 6. Keep READ behind earlier WRITEs, and repeat a lost READ in front of later requests | RDMA software relies on this order. |
 | 7. Immediate data and messages without data | Used by common RDMA software. |
 | 8. Completion queues in host memory, more than one | Faster than reading registers, expected by the driver. |
 | 9. Work queues in host memory with doorbells | Same reason, for the SQ and RQ. |
 | 10. RNR NAK, IPv6, smaller path MTU, retransmission for more QPs | Works with more networks and other RDMA cards. |
+| 5. Check `r_key` and give memory regions a protection domain | Needed before untrusted hosts can connect. |
 
 After that:
 

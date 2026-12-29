@@ -74,9 +74,8 @@ connected back to back in the Vivado simulator, including lost and damaged packe
 - WRITE, READ and SEND work. QPs 0 to 15 have a receive queue for 16 incoming SENDs each.
 - IPv4 only, 4096-byte path MTU, up to 4 queue pairs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
-- A READ that directly follows a WRITE to the same remote address may return the old data.
-- On the AS02MC04 the design uses 71% of the LUTs and meets timing, with little margin
-  (0.011 ns).
+- On the AS02MC04 the design uses 72% of the LUTs and meets timing, with little margin
+  (0.025 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
 

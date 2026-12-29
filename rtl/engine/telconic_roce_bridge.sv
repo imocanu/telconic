@@ -366,6 +366,7 @@ assign m_rd_req.last  = rd_req_if.data.last;
 assign m_rd_req.no_buf = 1'b0;
 assign m_rd_req.dma = 1'b0;
 assign m_rd_req.rd_done = 1'b0;
+assign m_rd_req.fence = {rd_req_if.data.rsrvd, rd_req_if.data.sid};
 assign m_rd_req_valid = rd_req_if.valid;
 assign rd_req_if.ready = m_rd_req_ready;
 
@@ -376,6 +377,7 @@ assign stack_wr_req.last  = wr_req_if.data.last;
 // READ data that no request waits for any more (see rx_exh_fsm in the core)
 assign stack_wr_req.no_buf = is_opcode_rd_resp(wr_req_if.data.opcode) && !wr_req_if.data.host;
 assign stack_wr_req.dma = 1'b0;
+assign stack_wr_req.fence = '0;
 assign stack_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
 
 assign m_rt_rd_cmd.addr = mem_rd_cmd_if.data[0 +: 64];

@@ -73,6 +73,9 @@ package telconic_pkg;
         logic [31:0] len;          // bytes
     } rq_wqe_t;
 
+    // Counts the host writes of the engine
+    localparam int WR_CNT_W = 22;
+
     // Memory request from the engine (host read or host write)
     typedef struct packed {
         logic [63:0] addr;
@@ -82,6 +85,7 @@ package telconic_pkg;
         logic        no_buf;       // no host buffer (incoming SEND): discard the data
         logic        dma;          // DMA address posted by software: no region check
         logic        rd_done;      // last packet of a signaled READ
+        logic [WR_CNT_W-1:0] fence; // READ response: host writes that must be done before
     } mem_req_t;
 
     // Completion queue entry, read by software from the CQ FIFO: bits [31:0] with

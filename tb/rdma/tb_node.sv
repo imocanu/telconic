@@ -31,6 +31,8 @@ byte unsigned mem[MEM_BYTES];
 int bad_access = 0;
 // accesses to the first page, where nothing is ever placed
 int null_access = 0;
+// extra time for every host write, in clock cycles
+int wr_delay = 0;
 
 telconic_axil_if #(.DATA_W(32), .ADDR_W(16)) axil();
 telconic_dma_desc_if #(.SRC_ADDR_W(64), .DST_ADDR_W(16), .LEN_W(20), .TAG_W(8)) rd_desc();
@@ -151,6 +153,7 @@ initial begin
         off = wr_desc.req_src_addr;
         tag = wr_desc.req_tag;
         ok = in_mem(a, len);
+        repeat (wr_delay) @(posedge clk);
         for (int row = 0; row < len; row += ROW_B) begin
             for (int s = 0; s < SEGS; s++) ram.rd_cmd_addr[s] <= SEG_AW'((off + row)/ROW_B);
             ram.rd_cmd_valid <= '1;
