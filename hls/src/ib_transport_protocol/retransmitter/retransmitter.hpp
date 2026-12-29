@@ -36,6 +36,15 @@ const uint32_t META_TABLE_SIZE = 2000;
 
 struct retransEvent;
 
+struct rxTimerUpdate
+{
+	ap_uint<16> qpn;
+	bool stop;
+	rxTimerUpdate() {}
+	rxTimerUpdate(ap_uint<16> qpn, bool stop)
+		:qpn(qpn), stop(stop) {}
+};
+
 struct retransUpdate
 {
 	ap_uint<16> qpn;
@@ -130,6 +139,12 @@ struct retransPointerEntry
 	ap_uint<16> tail;
 	bool valid;
 	bool failed; // telconic: the QP was given up; its requests fail at once
+	// telconic: the data of the first READ is missing, but the other side already
+	// answered a request with the PSN acked
+	bool ackedValid;
+	bool resentValid; // READs were sent again because of that, up to the PSN resent
+	ap_uint<24> acked;
+	ap_uint<24> resent;
 };
 
 typedef enum {INSERT, RELEASE, RX_RETRANS, TIMER_RETRANS} retransOperation ;
@@ -304,7 +319,12 @@ void retrans_meta_table(stream<retransMetaReq>&		meta_upd_req,
  * telconic: this process reports all finished requests (retrans2ack):
  *   - An ACK finishes every WRITE and SEND up to its PSN, so a lost ACK is made
  *     up for by the next one. It cannot finish a READ, whose data is missing.
- *   - The last response packet finishes a READ.
+ *   - The last response packet finishes a READ. Only the next missing packet of
+ *     the first READ is stored (retrans2rx_init), and only it restarts the timer.
+ *   - An answer to something behind a missing packet of a READ shows that it was
+ *     lost: READs up to this answer are sent again, each of them once. If this
+ *     does not help, the timeout does it. The answer is remembered (acked) for the WRITEs and
+ *     SENDs behind the READ, which are not sent again.
  *   - RT_FAIL and RT_RESET finish all requests of the QP with an error.
  */
 template <int INSTID = 0>
@@ -322,12 +342,13 @@ void process_retransmissions(
 	stream<ap_uint<16> >&			freeListFifo,
 	stream<ap_uint<16> >&			releaseFifo,
 	stream<retransEvent>&			retrans2event,
-	stream<ackMeta>&				retrans2ack
+	stream<ackMeta>&				retrans2ack,
+	stream<rxTimerUpdate>&			rxClearTimer_req
 ) {
 #pragma HLS PIPELINE II=1
 #pragma HLS INLINE off
 
-	enum retransStateType {MAIN, INSERT_0, INSERT_1, UPDATE_0, UPDATE_1, RETRANS_0, RETRANS_1, RETRANS_2, TIMER_RETRANS_0, FLUSH_0, FLUSH_1, FLUSH_END};
+	enum retransStateType {MAIN, INSERT_0, INSERT_1, UPDATE_0, UPDATE_1, UPDATE_2, RETRANS_0, RETRANS_1, RETRANS_2, TIMER_RETRANS_0, FLUSH_0, FLUSH_1, FLUSH_END};
 	static retransStateType rt_state = MAIN;
 	static retransUpdate update;
 	static ap_uint<16> curr;
@@ -336,6 +357,15 @@ void process_retransmissions(
 	static retransmission retrans;
 	static retransMetaEntry meta; //TODO register needed??
 	static retransPointerEntry ptrMeta;
+	static bool replay;		// finish what a remembered answer covers
+	static bool reached;	// UPDATE_1 to UPDATE_2
+	static bool isRead;
+	static bool isEnd;
+	static bool match;
+	static bool last;
+	static bool newest;
+	static bool sent;
+	static bool bounded;	// send again up to update.latest_acked_req only
 
 	switch (rt_state)
 	{
@@ -344,12 +374,14 @@ void process_retransmissions(
 		{
 			rx2retrans_upd.read(update);
 			pointerReqFifo.write(pointerReq(update.qpn, true)); // enquire whether we have previous req for this qpn
+			replay = false;
 			rt_state = UPDATE_0;
 			std::cout << std::hex << "[PROCESS RETRANSMISSION " << INSTID << "]: updating " << update.latest_acked_req << std::endl;
 		}
 		else if (!rx2retrans_req.empty())
 		{
 			rx2retrans_req.read(retrans);
+			bounded = false;
 			std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: RX Retransmit triggered!!" << std::endl;
 			// only the list update needs the lock
 			pointerReqFifo.write(pointerReq(retrans.qpn, retrans.op != RT_RETRY));
@@ -364,6 +396,7 @@ void process_retransmissions(
 		{
 			std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: TIMER Retransmit triggered!!" << std::endl;
 			timer2retrans_req.read(retrans);
+			bounded = false;
 			// Uses always head psn
 			pointerReqFifo.write(pointerReq(retrans.qpn, retrans.op != RT_RETRY));
 			rt_state = (retrans.op == RT_RETRY) ? TIMER_RETRANS_0 : FLUSH_0;
@@ -398,6 +431,8 @@ void process_retransmissions(
 			{
 				// First request for this qpn, write into both `Retrans Pointer Table`, `Retrans Meta Table`
 				ptrMeta.valid = true;
+				ptrMeta.ackedValid = false;
+				ptrMeta.resentValid = false;
 				ptrMeta.head = newMetaIdx;
 				ptrMeta.tail = newMetaIdx;
 				metaReqFifo.write(retransMetaReq(newMetaIdx, retransMetaEntry(insert)));
@@ -443,7 +478,7 @@ void process_retransmissions(
 				// Release lock
 				pointerUpdFifo.write(pointerUpdate(update.qpn, ptrMeta));
 				// telconic: rx_exh_fsm waits for an answer
-				if (update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_ONLY)
+				if (update.op_code != RC_ACK)
 				{
 					retrans2rx_init.write(retransRdInit(0, 0, 0, false));
 				}
@@ -455,58 +490,114 @@ void process_retransmissions(
 		if (!metaRspFifo.empty())
 		{
 			metaRspFifo.read(meta);
-			ap_uint<24> ahead = update.latest_acked_req - meta.psn; // MSB: the entry is newer than the ACK
-			bool isRead = (meta.opCode == RC_RDMA_READ_REQUEST);
-			bool isFirst = (update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_ONLY);
+			ap_uint<24> ahead = update.latest_acked_req - meta.psn; // MSB: the entry is newer than the answer
+			ap_uint<24> newer = update.latest_acked_req - ptrMeta.acked;
+			reached = (ahead[23] == 0);
+			isRead = (meta.opCode == RC_RDMA_READ_REQUEST);
+			isEnd = (update.op_code == RC_RDMA_READ_RESP_LAST || update.op_code == RC_RDMA_READ_RESP_ONLY);
+			match = isRead && update.op_code != RC_ACK && ahead == 0 && isEnd == (meta.length <= PMTU);
+			last = meta.isTail || ahead == 0;
+			newest = !ptrMeta.ackedValid || newer[23] == 0;
+			ap_uint<24> since = ptrMeta.resent - meta.psn;
+			sent = ptrMeta.resentValid && since[23] == 0;
+			rt_state = UPDATE_2;
+		}
+		break;
+	case UPDATE_2:
+		{
+			ap_uint<64> rspAddr = meta.localAddr;
+			bool isResp = (update.op_code != RC_ACK);
+			retransMetaReq metaReq(meta.next);
+			bool metaWrite = false;
 			bool more = false;
+			bool resend = false;
 
-			if (update.op_code == RC_ACK)
+			if (reached && !isRead)
 			{
-				if (!isRead && ahead[23] == 0)
+				// WRITE or SEND, also in front of an answered READ
+				retrans2ack.write(ackMeta(RC_ACK, update.qpn, meta.host, meta.localAddr(51,48), meta.localAddr(53,52), meta.lst, 0));
+				releaseFifo.write(ptrMeta.head);
+				ptrMeta.head = meta.next;
+				ptrMeta.valid = !meta.isTail;
+				more = !last;
+			}
+			else if (match && !isEnd)
+			{
+				// Packet update: a retransmission asks for the rest only
+				meta.localAddr += PMTU;
+				meta.remoteAddr += PMTU;
+				meta.length -= PMTU;
+				meta.psn += 1;
+				metaReq = retransMetaReq(ptrMeta.head, retransMetaEntry(meta));
+				metaWrite = true;
+			}
+			else if (match)
+			{
+				retrans2ack.write(ackMeta(update.op_code, update.qpn, meta.host, meta.localAddr(51,48), meta.localAddr(53,52), meta.lst, 0));
+				releaseFifo.write(ptrMeta.head);
+				ptrMeta.head = meta.next;
+				ptrMeta.valid = !meta.isTail;
+				more = !meta.isTail && ptrMeta.ackedValid;
+			}
+			else if (reached)
+			{
+				// data of this READ is missing
+				if (newest)
 				{
-					retrans2ack.write(ackMeta(RC_ACK, update.qpn, meta.host, meta.localAddr(51,48), meta.localAddr(53,52), meta.lst, 0));
-					releaseFifo.write(ptrMeta.head);
-					ptrMeta.head = meta.next;
-					ptrMeta.valid = !meta.isTail;
-					more = !meta.isTail && ahead != 0;
+					ptrMeta.acked = update.latest_acked_req;
+				}
+				ptrMeta.ackedValid = true;
+				if (!sent)
+				{
+					resend = true;
+					ptrMeta.resentValid = true;
+					ptrMeta.resent = update.latest_acked_req;
 				}
 			}
-			else
+			else if (replay)
 			{
-				// READ response: rx_ibh_fsm only lets the next expected PSN pass
-				bool match = isRead && ahead == 0;
-				if (isFirst)
-				{
-					// Address forwarding
-					retrans2rx_init.write(retransRdInit(match ? meta.localAddr : ap_uint<64>(0), match ? meta.lst : ap_uint<1>(0), meta.host, match));
-				}
-				if (match && (update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_MIDDLE))
-				{
-					// Packet update: a retransmission asks for the rest only
-					meta.localAddr += PMTU;
-					meta.remoteAddr += PMTU;
-					meta.length -= PMTU;
-					meta.psn += 1;
-					metaReqFifo.write(retransMetaReq(ptrMeta.head, retransMetaEntry(meta)));
-				}
-				else if (match)
-				{
-					retrans2ack.write(ackMeta(update.op_code, update.qpn, meta.host, meta.localAddr(51,48), meta.localAddr(53,52), meta.lst, 0));
-					releaseFifo.write(ptrMeta.head);
-					ptrMeta.head = meta.next;
-					ptrMeta.valid = !meta.isTail;
-				}
+				ptrMeta.ackedValid = false;
+				ptrMeta.resentValid = false;
+			}
+
+			// Address forwarding, one answer for each response packet
+			if (isResp && (match || !more))
+			{
+				retrans2rx_init.write(match ? retransRdInit(rspAddr, isEnd ? meta.lst : ap_uint<1>(0), meta.host, true) : retransRdInit(0, 0, 0, false));
+			}
+			if (match || (reached && !isRead && !replay && !more))
+			{
+				rxClearTimer_req.write(rxTimerUpdate(update.qpn, false));
 			}
 
 			if (more)
 			{
-				metaReqFifo.write(retransMetaReq(meta.next));
+				metaWrite = true;
+				rt_state = UPDATE_1;
+				if (match)
+				{
+					update.op_code = RC_ACK;
+					update.latest_acked_req = ptrMeta.acked;
+					replay = true;
+				}
 			}
 			else
 			{
 				// update the pointers and release the lock
 				pointerUpdFifo.write(pointerUpdate(update.qpn, ptrMeta));
 				rt_state = MAIN;
+				if (resend)
+				{
+					retrans.qpn = update.qpn;
+					bounded = true;
+					metaReq = retransMetaReq(ptrMeta.head);
+					metaWrite = true;
+					rt_state = RETRANS_2;
+				}
+			}
+			if (metaWrite)
+			{
+				metaReqFifo.write(metaReq);
 			}
 		}
 		break;
@@ -546,6 +637,8 @@ void process_retransmissions(
 	case FLUSH_END:
 		// the list is empty
 		ptrMeta.valid = false;
+		ptrMeta.ackedValid = false;
+		ptrMeta.resentValid = false;
 		ptrMeta.failed = (retrans.status != QP_ST_OK);
 		pointerUpdFifo.write(pointerUpdate(retrans.qpn, ptrMeta));
 		if (retrans.op == RT_RESET)
@@ -566,6 +659,7 @@ void process_retransmissions(
 				metaReqFifo.write(retransMetaReq(ptrMeta.head));
 				curr = ptrMeta.head;
 				rt_state = RETRANS_1;
+				rxClearTimer_req.write(rxTimerUpdate(retrans.qpn, false));
 			}
 		}
 		break;
@@ -617,14 +711,22 @@ void process_retransmissions(
 			rt_state = MAIN;
 			if (meta.valid)
 			{
-				if (!meta.isTail)
+				ap_uint<24> left = update.latest_acked_req - meta.psn;
+				ap_uint<24> known = ptrMeta.acked - meta.psn;
+				bool behind = bounded && left[23] == 1;
+				// telconic: not what the other side has already
+				bool skip = ptrMeta.ackedValid && known[23] == 0 && meta.opCode != RC_RDMA_READ_REQUEST;
+				if (!meta.isTail && !behind)
 				{
 					// keep retransmitting
 					metaReqFifo.write(retransMetaReq(meta.next));
 					rt_state = RETRANS_2;
 				}
-				std::cout << std::hex << "[PROCESS RETRANSMISSION " << INSTID << "]: retransmitting psn " << meta.psn << std::endl;
-				retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs));
+				if (!behind && !skip)
+				{
+					std::cout << std::hex << "[PROCESS RETRANSMISSION " << INSTID << "]: retransmitting psn " << meta.psn << std::endl;
+					retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs));
+				}
 			}
 		}
 		break;
@@ -678,7 +780,8 @@ void retransmitter(
 	stream<retransmission>& timer2retrans_req,
 	stream<retransEntry>&	tx2retrans_insertRequest,
 	stream<retransEvent>&	retrans2event,
-	stream<ackMeta>&		retrans2ack
+	stream<ackMeta>&		retrans2ack,
+	stream<rxTimerUpdate>&	rxClearTimer_req
 ) {
 //#pragma HLS DATAFLOW
 //#pragma HLS INTERFACE ap_ctrl_none register port=return
@@ -722,6 +825,7 @@ void retransmitter(
 		rt_freeListFifo,
 		rt_releaseFifo,
 		retrans2event,
-		retrans2ack
+		retrans2ack,
+		rxClearTimer_req
 	);
 }

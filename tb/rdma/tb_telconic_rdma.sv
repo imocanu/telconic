@@ -9,8 +9,9 @@
  *
  * +part=N selects the tests: 0 WRITE, 1 READ, 2 several requests, refused
  * requests and SEND, 3 to 6 WRITE and 7, 8 READ with a lost or damaged packet,
- * 9 memory regions, 10 to 15 incoming SEND (receive queue), 16 to 22 lost
- * connections and unusual ACKs. run.sh runs them all at the same time.
+ * 9 memory regions, 10 to 15 incoming SEND (receive queue), 16 to 22 and 26
+ * lost connections, lost and unusual answers, 23 to 25 and 27 READs mixed with other
+ * requests. run.sh runs them all at the same time.
  * +stall stops the link at random.
  */
 
@@ -43,6 +44,8 @@ logic [7:0] op_new = 8'h05;
 int syn_at[2] = '{-1, -1};
 // drop all packets to this QP
 logic [23:0] dead_qp[2] = '{0, 0};
+// drop all READ data
+bit drop_read[2] = '{0, 0};
 // stop the link for a while
 bit hold[2] = '{0, 0};
 bit show = 1'b0;
@@ -55,7 +58,8 @@ for (genvar i = 0; i < 2; i++) begin : link
 
     logic first = 1'b1;
     logic dead_reg = 1'b0;
-    wire  dead = first ? dead_qp[i] != 0 && {tx[i].tdata[33*8 +: 8], tx[i].tdata[34*8 +: 8], tx[i].tdata[35*8 +: 8]} == dead_qp[i] : dead_reg;
+    wire  read_data = tx[i].tdata[28*8 +: 8] >= 8'h0D && tx[i].tdata[28*8 +: 8] <= 8'h10;
+    wire  dead = first ? (drop_read[i] && read_data) || dead_qp[i] != 0 && {tx[i].tdata[33*8 +: 8], tx[i].tdata[34*8 +: 8], tx[i].tdata[35*8 +: 8]} == dead_qp[i] : dead_reg;
     always @(posedge clk) if (!rst && tx[i].tvalid && tx[i].tready) begin
         first <= tx[i].tlast;
         dead_reg <= dead;
@@ -95,6 +99,10 @@ end
 function automatic void fail(input string s);
     errors++;
     $display("ERROR at %0t: %s", $realtime, s);
+    if (errors == 5) begin
+        $display("FAIL");
+        $finish;
+    end
 endfunction
 
 logic [31:0] crc_table[256];
@@ -305,6 +313,35 @@ task automatic recover(input logic [23:0] psn);
     send("SEND after a new QP setup", 1, 9000);
     xfer("WRITE, more packets than the window", 0, 1, 100000);
     xfer("WRITE on the other QP", 0, 2, 5000);
+endtask
+
+// n READs of rlen bytes and n WRITEs of wlen bytes on QP 1, one after the other
+task automatic mixed(input string name, input int rlen, input int wlen, input int n);
+    static int seed = 120;
+    int bad, e0;
+    e0 = errors;
+    seed++;
+    for (int k = 0; k < n*rlen; k++) begin
+        n1.mem['h20000+k] = pat(seed, k);
+        n0.mem['h60000+k] = 8'hEE;
+    end
+    fill('h20000, n*wlen, seed+1);
+    clear('h80000, n*wlen);
+    for (int j = 0; j < n; j++) begin
+        n0.post(SQ_OP_READ, 1, 'h60000 + j*rlen, 'h20000 + j*rlen, rlen);
+        n0.post(SQ_OP_WRITE, 1, 'h20000 + j*wlen, 'h80000 + j*wlen, wlen);
+    end
+    for (int j = 0; j < n; j++) begin
+        expect_cq("READ", 1, 0, 1, 1500);
+        expect_cq("WRITE", 1, 0, 0, 1500);
+    end
+    expect_quiet();
+    #4us;
+    bad = 0;
+    for (int k = 0; k < n*rlen; k++) if (n0.mem['h60000+k] != pat(seed, k)) bad++;
+    if (bad != 0) fail($sformatf("READ: %0d bytes differ", bad));
+    check_data('h80000, n*wlen, seed+1, n*wlen);
+    $display("%-4s %s, %0d times (%0t)", errors == e0 ? "ok" : "FAIL", name, n, $realtime);
 endtask
 
 initial begin
@@ -688,7 +725,11 @@ initial begin
     end
     disable fork;
     hold[1] = 0;
-    #20us;
+    // repeated READ data is still on its way
+    do begin
+        p0 = pkts[0] + pkts[1];
+        #10us;
+    end while (pkts[0] + pkts[1] != p0);
     n0.counter(7, c);
     if (c == 0) fail("nothing was sent again");
     n0.wr(16'h0058, {16'd40, 12'd40, 4'd5});
@@ -762,18 +803,127 @@ initial begin
     end
 
     if (part == 22) begin
-    // the answer to a READ is lost, but the WRITE behind it is acknowledged: this
-    // must not look like a finished READ
-    n0.wr(16'h0058, {16'd20, 12'd20, 4'd2});
+    // the answer to a READ is lost, but the WRITE behind it is acknowledged: the
+    // READ is sent again at once, without waiting for the timeout
     e0 = errors;
     p0 = pkts[1]; drop_at[1] = p0;
+    mixed("READ lost, WRITE behind it", 3000, 1000, 1);
+    p0 = pkts[1]; drop_at[1] = p0 + 2;
+    mixed("one packet of a READ lost, WRITE behind it", 20000, 1000, 1);
+    p0 = pkts[1]; drop_at[1] = p0;
+    mixed("first of several READs lost", 3000, 9000, 4);
+    p0 = pkts[1]; drop_at[1] = p0 + 4;
+    mixed("last packet of a READ lost", 20000, 20000, 3);
+    p0 = pkts[0]; drop_at[0] = p0;
+    mixed("READ request lost", 9000, 5000, 3);
+    n0.counter(7, c);
+    if (c == 0) fail("nothing was sent again");
+    expect_err_state(0, 0);
+    xfer("WRITE afterwards", 0, 1, 100000);
+    xfer("READ afterwards", 1, 1, 20000);
+    end
+
+    if (part == 23) begin
+    // a READ returns what the WRITE or SEND before it wrote, also when the host
+    // memory is slow
+    e0 = errors;
+    for (int j = 0; j < 20; j++) begin
+        n1.wr_delay = j < 8 ? 0 : 400;
+        c = j % 4 == 0 ? 64 : j % 4 == 1 ? 5000 : 30000;
+        fill('h20000, c, 200+j);
+        for (int k = 0; k < c; k++) n0.mem['h60000+k] = 8'hEE;
+        if (j % 4 == 3) begin
+            n1.post_recv(1, 'h80000, c);
+            n0.post(SQ_OP_SEND, 1, 'h20000, 0, c, 0);
+        end else n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, c, 0);
+        n0.post(SQ_OP_READ, 1, 'h60000, 'h80000, c);
+        expect_cq("READ", 1, 0, 1, 3000);
+        if (j % 4 == 3) expect_recv(1, c);
+        c2 = 0;
+        for (int k = 0; k < c; k++) if (n0.mem['h60000+k] != pat(200+j, k)) c2++;
+        if (c2 != 0) fail($sformatf("round %0d: %0d of %0d bytes are old", j, c2, c));
+    end
+    n1.wr_delay = 0;
+    expect_quiet();
+    $display("%-4s READ behind WRITE and SEND", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 27) begin
+    e0 = errors;
+    // many small WRITEs wait for the host memory. How many of them the READ can
+    // overtake depends on where they wait, so try different numbers.
+    n1.wr_delay = 500;
+    for (int w = 8; w < 20; w++) begin
+        fill('h20000, w*64, 220+w);
+        for (int k = 0; k < w*64; k++) n0.mem['h60000+k] = 8'hEE;
+        for (int l = 0; l < w; l++) n0.post(SQ_OP_WRITE, 1, 'h20000 + l*64, 'h80000 + l*64, 64, 0);
+        n0.post(SQ_OP_READ, 1, 'h60000, 'h80000, w*64);
+        expect_cq("READ", 1, 0, 1, 3000);
+        c2 = 0;
+        for (int k = 0; k < w*64; k++) if (n0.mem['h60000+k] != pat(220+w, k)) c2++;
+        if (c2 != 0) fail($sformatf("%0d small WRITEs: %0d bytes are old", w, c2));
+    end
+    n1.wr_delay = 0;
+    expect_quiet();
+    $display("%-4s READ behind many small WRITEs", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 24) begin
+    // READs and WRITEs mixed on one QP, nothing lost: nothing may be sent again
+    for (int j = 0; j < 4; j++) begin
+        mixed("long READ, short WRITE", 60000, 64, 1);
+        mixed("READs and WRITEs", 20000, 9000, 4);
+        mixed("short READs and WRITEs", 64, 64, 12);
+    end
+    if (!stall) begin
+        n0.counter(7, c);
+        if (c != 0) fail($sformatf("%0d packets sent again", c));
+    end
+    end
+
+    if (part == 25) begin
+    // node 1 writes to node 0 on the QP on which node 0 reads
+    for (int r = 0; r < 6; r++) begin
+        e0 = errors;
+        for (int k = 0; k < 60000; k++) begin
+            n1.mem['h20000+k] = pat(70+r, k);
+            n1.mem['h40000+k] = pat(80+r, k);
+            n0.mem['h60000+k] = 8'hEE;
+            n0.mem['h90000+k] = 8'hEE;
+        end
+        fork
+            n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 60000);
+            begin #(r * 300ns); n1.post(SQ_OP_WRITE, 1, 'h40000, 'h90000, 60000); end
+        join
+        expect_cq("READ", 1, 0, 1, 3000);
+        n1.poll_cq(e, ok, 3000);
+        if (!ok || e.error) fail("WRITE of node 1 did not complete");
+        #4us;
+        c = 0; c2 = 0;
+        for (int k = 0; k < 60000; k++) begin
+            if (n0.mem['h60000+k] != pat(70+r, k)) c++;
+            if (n0.mem['h90000+k] != pat(80+r, k)) c2++;
+        end
+        if (c + c2 != 0) fail($sformatf("%0d bytes of the READ and %0d of the WRITE differ", c, c2));
+        $display("%-4s READ and WRITE in opposite directions", errors == e0 ? "ok" : "FAIL");
+    end
+    end
+
+    if (part == 26) begin
+    // READ data never arrives, but every WRITE is acknowledged: the QP must fail
+    n0.wr(16'h0058, {16'd20, 12'd20, 4'd3});
+    e0 = errors;
+    drop_read[1] = 1;
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 1000);
     n0.post(SQ_OP_READ, 1, 'h60000, 'h20000, 3000);
     n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 1000);
+    expect_cq("WRITE", 1, 0);
     expect_cq("READ", 1, CQE_ST_RETRY, 1);
     expect_cq("WRITE", 1, CQE_ST_FLUSH);
     expect_quiet();
+    drop_read[1] = 0;
     expect_err_state(32'h2, 1);
-    $display("%-4s lost READ in front of an acknowledged WRITE", errors == e0 ? "ok" : "FAIL");
+    $display("%-4s READ data never arrives", errors == e0 ? "ok" : "FAIL");
     recover(24'h080000);
     end
 

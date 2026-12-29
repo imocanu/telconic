@@ -272,7 +272,6 @@ void rx_ibh_fsm(
 	stream<fwdPolicy>& ibhDropMetaFifo,
 	//stream<ackMeta>& m_axis_rx_ack_meta,
 #ifdef RETRANS_EN
-	stream<rxTimerUpdate>&	rxClearTimer_req,
 	stream<retransUpdate>&	rx2retrans_upd,
 #endif
 	ap_uint<32>&		regInvalidPsnDropCount
@@ -321,12 +320,15 @@ void rx_ibh_fsm(
                 m_axis_dbg.write(psnPkg(meta.op_code, meta.psn, qpState.epsn, 0));
             #endif
 
-			// telconic: a response must belong to a request that is not finished.
-			// Before, any late or repeated ACK finished the oldest request of the
-			// QP, or stopped the receive path if there was none.
+			// telconic: every answer up to the newest request goes to the
+			// retransmitter. It knows which requests are not finished and ignores
+			// the rest, so late, repeated and missing answers do no harm. A NAK
+			// must belong to a request that is not acknowledged.
 			ap_uint<24> outstanding = qpState.max_forward + 1 - qpState.epsn;
 			ap_uint<24> distance = meta.psn - qpState.epsn;
-			bool inWindow = isResponse ? (distance < outstanding && (distance == 0 || meta.op_code == RC_ACK)) : (distance == 0);
+			ap_uint<24> behindNewest = qpState.max_forward - meta.psn;
+			bool isNew = distance < outstanding;
+			bool inWindow = isResponse ? (emeta.isNak ? isNew : behindNewest[23] == 0) : (distance == 0);
 
 			if (inWindow)
 			{
@@ -343,7 +345,7 @@ void rx_ibh_fsm(
 
 				// Update psn
 				//TODO for last param we need vaddr here!
-				if (!emeta.isNak)
+				if (!emeta.isNak && (!isResponse || isNew))
 				{
 					// if the next req is invalid, trigger NAK
 					stateTable_upd_req.write(rxStateReq(meta.dest_qp, meta.psn+emeta.numPkg, isResponse));
@@ -363,20 +365,6 @@ void rx_ibh_fsm(
                         m_axis_rx_ack_meta.write(ackMeta(meta.op_code != RC_ACK, meta.dest_qp));
                     }*/
 				}
-				// Check if no oustanding requests -> stop timer
-				if (isResponse && meta.op_code != RC_RDMA_READ_RESP_MIDDLE)
-				{
-					// telconic: never stop it, a READ can still be missing. It
-					// stops by itself when there is nothing to send again.
-					rxClearTimer_req.write(rxTimerUpdate(meta.dest_qp, false));
-#ifndef __SYNTHESIS__
-					if (meta.psn  == qpState.max_forward)
-					{
-						std::cout << std::hex << "[RX IBH FSM " << INSTID << "]: clearing transport timer at psn " << meta.psn << std::endl;
-					}
-#endif
-				}
-
                 #ifdef DBG_IBV
                     m_axis_dbg.write(psnPkg(meta.op_code, meta.psn, qpState.epsn, 1));
                 #endif
@@ -445,7 +433,15 @@ void rx_ibh_fsm(
 				ibhDropMetaFifo.write(fwdPolicy(true, false));
 
 				// Issue NAK TODO NAK has to be in sequence
-				if (meta.op_code != RC_ACK)
+				// telconic: nothing to answer or to store for a response
+				if (isResponse)
+				{
+					if (meta.op_code != RC_ACK)
+					{
+						ibhDropFifo.write(true);
+					}
+				}
+				else
 				{
 					// A read request has no payload to drop
 					if (meta.op_code != RC_RDMA_READ_REQUEST)
@@ -455,17 +451,9 @@ void rx_ibh_fsm(
 					// Do not generate further ACK/NAKs until we received a valid pkg
 					if (qpState.retryCounter == 0x7)
 					{
-						if (isResponse)
-						{
-							std::cout << "[RX IBH FSM " << INSTID << "]: sending NAK on psn " << meta.psn << std::endl;
-							ibhEventFifo.write(ackEvent(meta.dest_qp, meta.psn, true));
-						}
-						else
-						{
-							std::cout << "[RX IBH FSM " << INSTID << "]: sending NAK on epsn " << qpState.epsn << std::endl;
-							// Setting NAK to epsn, since otherwise epsn-1 is used
-							ibhEventFifo.write(ackEvent(meta.dest_qp, qpState.epsn, true));
-						}
+						std::cout << "[RX IBH FSM " << INSTID << "]: sending NAK on epsn " << qpState.epsn << std::endl;
+						// Setting NAK to epsn, since otherwise epsn-1 is used
+						ibhEventFifo.write(ackEvent(meta.dest_qp, qpState.epsn, true));
 						qpState.retryCounter--;
 					}
 					// We do not increment PSN
@@ -519,7 +507,6 @@ void rx_exh_fsm(
 	stream<readRequest>& readRequestFifo,
 	stream<rxMsnReq>& rxExh2msnTable_upd_req,
 	//stream<mqPopReq>& rx_readReqAddr_pop_req,
-	stream<ackEvent>& rx_exhEventMetaFifo,
 	stream<pkgSplit>& rx_pkgSplitTypeFifo,
 	stream<pkgShift>& rx_pkgShiftTypeFifo
 ) {
@@ -537,6 +524,9 @@ void rx_exh_fsm(
 	static bool consumeReadInit;
 	//static rxReadReqRsp readReqMeta;
 	static retransRdInit readReqInit;
+	// telconic: write commands so far. Host memory must not be read for a READ
+	// before those in front of it are done.
+	static ap_uint<22> wrCnt = 0;
 
 
 	switch (pe_fsmState)
@@ -557,7 +547,9 @@ void rx_exh_fsm(
 			}*/
 #endif
 			// The retransmitter sends no init for a NAK (rx_ibh_fsm skips the update)
-			if ((meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_FIRST) && !exHeader.getAckHeader().isNAK())
+			// telconic: it tells for every response packet whether and where to store it
+			if (meta.op_code == RC_RDMA_READ_RESP_MIDDLE || ((meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_FIRST ||
+					meta.op_code == RC_RDMA_READ_RESP_LAST) && !exHeader.getAckHeader().isNAK()))
 			{
 				consumeReadInit = true;
 				//rx_readReqAddr_pop_req.write(mqPopReq(meta.dest_qp));
@@ -582,6 +574,10 @@ void rx_exh_fsm(
 			{
 				retrans2rx_init.read(readReqInit);
 			}
+			else
+			{
+				readReqInit = retransRdInit(0, 0, 0, false);
+			}
 			pe_fsmState = DATA;
 		}
 		break;
@@ -602,8 +598,9 @@ void rx_exh_fsm(
 			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_F, 0, payLoadLength, PKG_NR, PKG_HOST, 0));
 			// Update state
 			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
+			wrCnt++;
 			// Trigger ACK
-			rx_exhEventMetaFifo.write(ackEvent(meta.dest_qp, meta.psn, false));
+			readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_NONE, meta.dest_qp));
 
@@ -620,8 +617,9 @@ void rx_exh_fsm(
 			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, 0, payLoadLength, PKG_NR, PKG_HOST, 0));
 			// Update state
 			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
+			wrCnt++;
 			// Trigger ACK
-			rx_exhEventMetaFifo.write(ackEvent(meta.dest_qp, meta.psn, false));
+			readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_NONE, meta.dest_qp));
 
@@ -655,8 +653,9 @@ void rx_exh_fsm(
 				// Update state
 				//TODO msn, only for ONLY??
 				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1, rdmaHeader.getVirtualAddress()+payLoadLength, remainingLength, 1));
-				// Trigger ACK
-				rx_exhEventMetaFifo.write(ackEvent(meta.dest_qp, meta.psn, false));
+				wrCnt++;
+			// Trigger ACK
+				readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
 				rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 				rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_RETH, meta.dest_qp));
 				pe_fsmState = META;
@@ -683,8 +682,9 @@ void rx_exh_fsm(
 
 			//TODO msn only on LAST??
 			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1, dmaMeta.vaddr+payLoadLength, remainingLength, 1));
+			wrCnt++;
 			// Trigger ACK
-			rx_exhEventMetaFifo.write(ackEvent(meta.dest_qp, meta.psn, false));
+			readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_NONE, meta.dest_qp));
 			pe_fsmState = META;
@@ -696,7 +696,7 @@ void rx_exh_fsm(
 			RdmaExHeader<WIDTH> rdmaHeader = exHeader.getRdmaHeader();
 			if (rdmaHeader.getLength() != 0)
 			{
-				readRequestFifo.write(readRequest(meta.dest_qp, rdmaHeader.getVirtualAddress(), rdmaHeader.getLength(), meta.psn));
+				readRequestFifo.write(readRequest(meta.dest_qp, rdmaHeader.getVirtualAddress(), rdmaHeader.getLength(), meta.psn, wrCnt));
 				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
 			}
 			pe_fsmState = META;
@@ -727,26 +727,8 @@ void rx_exh_fsm(
 			payLoadLength = udpLength - (8 + 12 + 4 + 4); //UDP, BTH, AETH, CRC
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_AETH, meta.dest_qp));
 			
-			if (meta.op_code == RC_RDMA_READ_RESP_FIRST) 
-			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
-				//TODO maybe not the best way to store the vaddr in the msnTable
-				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, readReqInit.laddr+payLoadLength, readReqInit.valid ? payLoadLength : ap_uint<32>(0), readReqInit.lst));
-                std::cout << "[RX EXH FSM " << INSTID << "]: read resp first: " << std::hex << readReqInit.laddr << ", last: " << readReqInit.lst << std::endl;
-			}
-			if (meta.op_code == RC_RDMA_READ_RESP_ONLY) 
-			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, readReqInit.lst, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
-				//TODO maybe not the best way to store the vaddr in the msnTable
-				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, readReqInit.laddr+payLoadLength, payLoadLength, readReqInit.lst));
-                std::cout << "[RX EXH FSM " << INSTID << "]: read resp only: " << std::hex <<  readReqInit.laddr << ", last: " << readReqInit.lst << std::endl;
-			}
-			if (meta.op_code == RC_RDMA_READ_RESP_LAST) 
-			{
-				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, dmaMeta.lst, dmaMeta.vaddr, payLoadLength, PKG_NR, dmaMeta.dma_length != 0, 0));
-                std::cout << "[RX EXH FSM " << INSTID << "]: read resp last: " << std::hex << dmaMeta.vaddr << ", last: " << dmaMeta.lst << std::endl;
-			}
-			
+			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, readReqInit.lst, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
+			wrCnt++;
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			pe_fsmState = META;
 			break;
@@ -755,10 +737,8 @@ void rx_exh_fsm(
 			// [BTH][PayLd]
 			payLoadLength = udpLength - (8 + 12 + 4); //UDP, BTH, CRC
 			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_NONE, meta.dest_qp));
-			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, dmaMeta.vaddr, payLoadLength, PKG_NR, dmaMeta.dma_length != 0, 0));
-            std::cout << "[RX EXH FSM " << INSTID << "]: read resp middle: " << std::hex << dmaMeta.vaddr << std::endl;
-
-			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn, dmaMeta.vaddr+payLoadLength, dmaMeta.dma_length, dmaMeta.lst));
+			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, readReqInit.laddr, payLoadLength, PKG_NR, readReqInit.valid, 0));
+			wrCnt++;
 			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
 			pe_fsmState = META;
 			break;
@@ -942,6 +922,7 @@ void rx_exh_payload(
 template <int INSTID = 0>
 void handle_read_requests(	
 	stream<readRequest>& requestIn,
+	stream<ackEvent>& ackIn,
 	stream<memCmdInternal>&	memoryReadCmd,
 	stream<event>& readEventFifo
 ) {
@@ -955,6 +936,7 @@ void handle_read_requests(
 	ap_uint<64> readAddr;
 	ap_uint<32> readLength;
 	ap_uint<32> dmaLength;
+	memCmdInternal cmd;
 
 	switch (hrr_fsmState)
 	{
@@ -962,6 +944,14 @@ void handle_read_requests(
 		if (!requestIn.empty())
 		{
 			requestIn.read(request);
+			// telconic: ACKs take the same way as READ responses, so none gets
+			// ahead of an earlier response
+			if (request.isAck)
+			{
+				ackEvent aev(request.qpn, request.psn, false);
+				readEventFifo.write(event(aev));
+				break;
+			}
 			readAddr = request.vaddr;
 			readLength = request.dma_length;
 			dmaLength = request.dma_length;
@@ -975,9 +965,16 @@ void handle_read_requests(
 				hrr_fsmState = GENERATE;
 			}
 
-			memoryReadCmd.write(memCmdInternal(readOpcode, request.qpn, readAddr, readLength, request.host, PKG_NR, 0));
+			cmd = memCmdInternal(readOpcode, request.qpn, readAddr, readLength, request.host, PKG_NR, 0);
+		cmd.wrCnt = request.wrCnt;
+		memoryReadCmd.write(cmd);
 			readEventFifo.write(event(readOpcode, request.qpn, readLength, request.psn));
             std::cout << "[READ_HANDLER " << INSTID << "]: read handler init packet, psn " << request.psn << std::endl;
+		}
+		else if (!ackIn.empty())
+		{
+			ackEvent aev = ackIn.read();
+			readEventFifo.write(event(aev));
 		}
 		break;
 	case GENERATE:
@@ -999,7 +996,9 @@ void handle_read_requests(
             std::cout << "[READ_HANDLER " << INSTID << "]: read handler last packet, psn " << request.psn << std::endl;
 		}
 		request.psn++;
-		memoryReadCmd.write(memCmdInternal(readOpcode, request.qpn, readAddr, readLength, request.host, PKG_NR, 0));
+		cmd = memCmdInternal(readOpcode, request.qpn, readAddr, readLength, request.host, PKG_NR, 0);
+		cmd.wrCnt = request.wrCnt;
+		memoryReadCmd.write(cmd);
 		readEventFifo.write(event(readOpcode, request.qpn, readLength, request.psn));
 
 		break;
@@ -1168,6 +1167,7 @@ void local_req_handler(
  */
 template <int WIDTH, int INSTID = 0>
 void mem_cmd_merger(
+	stream<bool>& orderFifo,
 	stream<memCmdInternal>& remoteReadRequests,
 	stream<memCmdInternal>& localReadRequests,
 	stream<memCmd>& out,
@@ -1176,31 +1176,42 @@ void mem_cmd_merger(
 #pragma HLS inline off
 #pragma HLS pipeline II=1
 
+	// telconic: payload in the order of the packets, see meta_order
+	static bool waiting = false;
+	static bool isRemote;
 	memCmdInternal cmd;
 
-	if (!remoteReadRequests.empty())
+	if (!waiting && !orderFifo.empty())
 	{
+		isRemote = orderFifo.read();
+		waiting = true;
+	}
+
+	if (waiting && isRemote && !remoteReadRequests.empty())
+	{
+		waiting = false;
         std::cout << "[MEM CMD MERGER " << INSTID << "]: reading remote request" << std::endl;
 		remoteReadRequests.read(cmd);
 
 		if(cmd.op_code == RC_RDMA_READ_RESP_ONLY || cmd.op_code == RC_RDMA_READ_RESP_LAST) 
 		{
-			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_F, cmd.addr, cmd.len, PKG_NR, cmd.host, 0));
+			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_F, cmd.addr, cmd.len, PKG_NR, cmd.host, 0, cmd.wrCnt));
 			pkgInfoFifo.write(pkgInfo(AETH, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
 		}
 		if(cmd.op_code == RC_RDMA_READ_RESP_MIDDLE) 
 		{
-			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_NF, cmd.addr, cmd.len, PKG_NR, cmd.host, 0));
+			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_NF, cmd.addr, cmd.len, PKG_NR, cmd.host, 0, cmd.wrCnt));
 			pkgInfoFifo.write(pkgInfo(RAW, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
 		}
 		if(cmd.op_code == RC_RDMA_READ_RESP_FIRST) 
 		{
-			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_NF, cmd.addr, cmd.len, PKG_NR, cmd.host, 0));
+			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_NF, cmd.addr, cmd.len, PKG_NR, cmd.host, 0, cmd.wrCnt));
 			pkgInfoFifo.write(pkgInfo(AETH, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
 		}
 	}
-	else if (!localReadRequests.empty())
+	else if (waiting && !isRemote && !localReadRequests.empty())
 	{
+		waiting = false;
 		localReadRequests.read(cmd);
 
 		std::cout << "[MEM CMD MERGER " << INSTID << "]: reading local request, opcode - " << std::hex << cmd.op_code 
@@ -1365,18 +1376,48 @@ void tx_pkg_arbiter(
 }
 
 /**
- * TX meta merger
- * 
- * rx_ackEventFifo RC_ACK from ibh and exh
- * rx_readEvenFifo READ events from RX side
- * tx_appMetaFifo, retransmission events, WRITEs and READ_REQ only
+ * telconic: order of the packets to send: READ responses and ACKs (rx_readEvenFifo)
+ * before requests (tx_appMetaFifo). mem_cmd_merger asks for the payload in the
+ * same order, so a packet never gets the data of another one.
  */
 template <int INSTID = 0>
-void meta_merger(	
-	stream<ackEvent>&	rx_ackEventFifo,
+void meta_order(
 	stream<event>&		rx_readEvenFifo,
 	stream<event>&		tx_appMetaFifo,
-	//stream<event>&		timer2exhFifo,
+	stream<event>&		tx_orderedMetaFifo,
+	stream<bool>&		orderFifo
+) {
+#pragma HLS inline off
+#pragma HLS pipeline II=1
+
+	event ev;
+
+	if (!rx_readEvenFifo.empty())
+	{
+		rx_readEvenFifo.read(ev);
+		tx_orderedMetaFifo.write(ev);
+		if (ev.op_code != RC_ACK)
+		{
+			orderFifo.write(true);
+		}
+	}
+	else if (!tx_appMetaFifo.empty())
+	{
+		tx_appMetaFifo.read(ev);
+		tx_orderedMetaFifo.write(ev);
+		if (ev.op_code != RC_RDMA_READ_REQUEST)
+		{
+			orderFifo.write(false);
+		}
+	}
+}
+
+/**
+ * TX meta merger
+ */
+template <int INSTID = 0>
+void meta_merger(
+	stream<event>&		tx_orderedMetaFifo,
 	stream<ap_uint<16> >&	tx_connTable_req,
 	stream<ibhMeta>&	tx_ibhMetaFifo,
 	stream<event>&		tx_exhMetaFifo
@@ -1384,34 +1425,12 @@ void meta_merger(
 #pragma HLS inline off
 #pragma HLS pipeline II=1
 
-	ackEvent aev;
 	event ev;
 	ap_uint<16> key = 0; //TODO hack
 
-	if (!rx_ackEventFifo.empty())
+	if (!tx_orderedMetaFifo.empty())
 	{
-		rx_ackEventFifo.read(aev);
-
-		tx_connTable_req.write(aev.qpn(15, 0));
-		// PSN used for read response
-		tx_ibhMetaFifo.write(ibhMeta(RC_ACK, key, aev.qpn, aev.psn, aev.validPsn));
-		tx_exhMetaFifo.write(event(aev));
-		std::cout << "[META MERGER " << INSTID << "]: reading from ack event with qpn " << aev.qpn << ", psn " << aev.psn << std::endl;
-	}
-	else if (!rx_readEvenFifo.empty())
-	{
-		rx_readEvenFifo.read(ev);
-		tx_connTable_req.write(ev.qpn(15, 0));
-		// PSN used for read response
-		ibhMeta meta(ev.op_code, key, ev.qpn, ev.psn, ev.validPsn);
-		meta.padCnt = padCount(ev.op_code, ev.length);
-		tx_ibhMetaFifo.write(meta);
-		tx_exhMetaFifo.write(ev);
-		std::cout << "[META MERGER " << INSTID << "]: reading from read event with qpn " << ev.qpn << ", psn " << ev.psn << std::endl;
-	}
-	else if (!tx_appMetaFifo.empty()) //TODO rename
-	{
-		tx_appMetaFifo.read(ev);
+		tx_orderedMetaFifo.read(ev);
 
 		ap_uint<22> numPkg = 1;
 		if (ev.op_code == RC_RDMA_READ_REQUEST)
@@ -1421,14 +1440,14 @@ void meta_merger(
 
 		tx_connTable_req.write(ev.qpn(15, 0));
 		ibhMeta meta(ev.op_code, key, ev.qpn, numPkg); //local
-		if (ev.validPsn) //retransmit
+		if (ev.validPsn) // response, ACK or retransmission
 		{
 			meta = ibhMeta(ev.op_code, key, ev.qpn, ev.psn, ev.validPsn);
 		}
 		meta.padCnt = padCount(ev.op_code, ev.length);
 		tx_ibhMetaFifo.write(meta);
 		tx_exhMetaFifo.write(ev);
-		std::cout << "[META MERGER " << INSTID << "]: reading from app event with qpn " << ev.qpn << ", psn " << ev.psn << std::endl;
+		std::cout << "[META MERGER " << INSTID << "]: reading event with qpn " << ev.qpn << ", psn " << ev.psn << std::endl;
 	}
 	/*else if (!timer2exhFifo.empty())
 	{
@@ -2324,18 +2343,14 @@ void ib_transport_protocol(
 	#pragma HLS DATA_PACK variable=rx_pkgShiftTypeFifo
 #endif 
 	static stream<ackEvent>  rx_ibhEventFifo("rx_ibhEventFifo"); //TODO rename
-	static stream<ackEvent>  rx_exhEventMetaFifo("rx_exhEventMetaFifo");
 	static stream<memCmdInternal> rx_remoteMemCmd("rx_remoteMemCmd");
-	#pragma HLS STREAM depth=2 variable=rx_ibhEventFifo
-	#pragma HLS STREAM depth=2 variable=rx_exhEventMetaFifo
+	#pragma HLS STREAM depth=16 variable=rx_ibhEventFifo
 	#pragma HLS STREAM depth=64 variable=rx_remoteMemCmd
 #if defined( __VITIS_HLS__)
 	#pragma HLS aggregate  variable=rx_ibhEventFifo compact=bit
-	#pragma HLS aggregate  variable=rx_exhEventMetaFifo compact=bit
 	#pragma HLS aggregate  variable=rx_remoteMemCmd compact=bit
 #else
 	#pragma HLS DATA_PACK variable=rx_ibhEventFifo
-	#pragma HLS DATA_PACK variable=rx_exhEventMetaFifo
 	#pragma HLS DATA_PACK variable=rx_remoteMemCmd
 #endif
 
@@ -2464,11 +2479,9 @@ void ib_transport_protocol(
 	static stream<ap_uint<16> > exh_lengthFifo("exh_lengthFifo");
 	static stream<readRequest>	rx_readRequestFifo("rx_readRequestFifo");
 	static stream<event>		rx_readEvenFifo("rx_readEvenFifo");
-	static stream<ackEvent>		rx_ackEventFifo("rx_ackEventFifo");
 	#pragma HLS STREAM depth=4 variable=exh_lengthFifo
 	#pragma HLS STREAM depth=16 variable=rx_readRequestFifo
 	#pragma HLS STREAM depth=64 variable=rx_readEvenFifo
-	#pragma HLS STREAM depth=32 variable=rx_ackEventFifo
 #if defined( __VITIS_HLS__)
 	#pragma HLS aggregate  variable=rx_readRequestFifo compact=bit
 	#pragma HLS bind_storage variable=rx_readRequestFifo type=FIFO impl=LUTRAM
@@ -2476,12 +2489,9 @@ void ib_transport_protocol(
 	#pragma HLS aggregate  variable=rx_readEvenFifo compact=bit
 	#pragma HLS bind_storage variable=rx_readEvenFifo type=FIFO
 
-	#pragma HLS aggregate  variable=rx_ackEventFifo compact=bit
-	#pragma HLS bind_storage variable=rx_ackEventFifo type=FIFO impl=LUTRAM
 #else
 	#pragma HLS DATA_PACK variable=rx_readRequestFifo
 	#pragma HLS DATA_PACK variable=rx_readEvenFifo
-	#pragma HLS DATA_PACK variable=rx_ackEventFifo
 #endif
 
 	// Read Req Table
@@ -2617,7 +2627,6 @@ void ib_transport_protocol(
 		rx_ibhDropMetaFifo,
 		//m_axis_rx_ack_meta,
 #ifdef RETRANS_EN
-		rxClearTimer_req,
 		rx2retrans_upd,
 #endif
 		regInvalidPsnDropCount
@@ -2649,7 +2658,6 @@ void ib_transport_protocol(
 		rx_readRequestFifo,
 		rxExh2msnTable_upd_req,
 		//rx_readReqAddr_pop_req,
-		rx_exhEventMetaFifo,
 		//rx_rethSift2mergerFifo,
 		//rx_exh2aethShiftFifo,
 		//rx_exhNoShiftFifo,
@@ -2671,12 +2679,11 @@ void ib_transport_protocol(
 
 	handle_read_requests<INSTID>(	
 		rx_readRequestFifo,
+		rx_ibhEventFifo,
 		rx_remoteMemCmd,
 		rx_readEvenFifo
 	);
 
-	//TODO is order important??
-	stream_merger<ackEvent>(rx_exhEventMetaFifo, rx_ibhEventFifo, rx_ackEventFifo);
 
 	// RETH: 16 bytes
 	//TODO not required for AXI_WIDTH == 64, also this seems to have a bug, this goes together with the hack in process_exh where we don't write the first word out
@@ -2728,7 +2735,13 @@ void ib_transport_protocol(
 	stream_merger(tx_split2rethMerge, tx_appDataFifo, tx_rethMerge2rethShift);
 #endif
 	//merges and orders event going to TX path
-	meta_merger<INSTID>(rx_ackEventFifo, rx_readEvenFifo, tx_appMetaFifo, tx_ibhconnTable_req, tx_ibhMetaFifo, tx_exhMetaFifo);
+	static stream<event> tx_orderedMetaFifo("tx_orderedMetaFifo");
+	static stream<bool> tx_orderFifo("tx_orderFifo");
+	#pragma HLS STREAM depth=32 variable=tx_orderedMetaFifo
+	#pragma HLS STREAM depth=64 variable=tx_orderFifo
+	#pragma HLS aggregate  variable=tx_orderedMetaFifo compact=bit
+	meta_order<INSTID>(rx_readEvenFifo, tx_appMetaFifo, tx_orderedMetaFifo, tx_orderFifo);
+	meta_merger<INSTID>(tx_orderedMetaFifo, tx_ibhconnTable_req, tx_ibhMetaFifo, tx_exhMetaFifo);
 
 	//Shift playload by 4 bytes for AETH (data from memory)
 	lshiftWordByOctet<WIDTH,12,INSTID>(((AETH_SIZE%WIDTH)/8), tx_split2aethShift, tx_aethShift2payFifo);
@@ -2772,7 +2785,7 @@ void ib_transport_protocol(
 	tx_ipUdpMetaMerger(tx_connTable2ibh_rsp, tx_lengthFifo, m_axis_tx_meta, tx_dstQpFifo);
 
 	//merge read requests
-	mem_cmd_merger<WIDTH>(rx_remoteMemCmd, tx_localMemCmdFifo, m_axis_mem_read_cmd, tx_pkgInfoFifo);
+	mem_cmd_merger<WIDTH>(tx_orderFifo, rx_remoteMemCmd, tx_localMemCmdFifo, m_axis_mem_read_cmd, tx_pkgInfoFifo);
 
 
 	// ------------------------------------------------------------------------------------------------
@@ -2840,7 +2853,8 @@ void ib_transport_protocol(
 		timer2retrans_req,
 		tx2retrans_insertRequest,
 		retransmitter2exh_eventFifo,
-		m_axis_rx_ack_meta
+		m_axis_rx_ack_meta,
+		rxClearTimer_req
 	);
 #endif
 

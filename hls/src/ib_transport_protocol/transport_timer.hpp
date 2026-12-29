@@ -47,15 +47,6 @@ struct transportTimerEntry
 	bool		active;
 };
 
-struct rxTimerUpdate
-{
-	ap_uint<16> qpn;
-	bool stop;
-	rxTimerUpdate() {}
-	rxTimerUpdate(ap_uint<16> qpn, bool stop)
-		:qpn(qpn), stop(stop) {}
-};
-
 /*
  * page 352
  * One timer per QP

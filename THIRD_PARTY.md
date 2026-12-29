@@ -31,7 +31,7 @@ talks to the hardware through registers and memory.
 | Coyote interfaces (`AXI4S`, `metaIntf`, ...) | `telconic_roce_axi4s`, `telconic_roce_metaintf`, ... |
 | Coyote package `lynxTypes` (template) | `telconic_roce_pkg` (rendered with fixed values) |
 | Xilinx `axis_data_fifo_*` IP | `telconic_roce_axis_fifo` (new, telconic) |
-| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`; changes for ACK handling, failed QPs and the retry settings in `ib_transport_protocol/` are marked `telconic:`) |
+| HLS top function `rocev2_top` | `telconic_rocev2_ip` (renamed by `hls/build.tcl`; changes for ACK handling, READ order and repeat, failed QPs and the retry settings in `ib_transport_protocol/` are marked `telconic:`) |
 
 ## Not included
 

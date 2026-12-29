@@ -136,6 +136,21 @@ struct ifConnReq
 				:qpn(qpn), remote_qpn(remote_qpn), remote_ip_address(remote_ip_address), remote_udp_port(remote_udp_port) {}
 };
 
+struct ackEvent
+{
+	ap_uint<24> qpn;
+	ap_uint<24>	psn;
+	bool		validPsn;
+	bool		isNak;
+	ackEvent() {}
+	ackEvent(ap_uint<24> qpn)
+		:qpn(qpn), psn(0), validPsn(false), isNak(false) {}
+	ackEvent(ap_uint<24> qpn, bool nak)
+			:qpn(qpn), psn(0), validPsn(false), isNak(nak) {}
+	ackEvent(ap_uint<24> qp, ap_uint<24> psn, bool nak)
+			:qpn(qp), psn(psn), validPsn(true), isNak(nak) {}
+};
+
 struct readRequest
 {
 	ap_uint<24> qpn;
@@ -143,11 +158,16 @@ struct readRequest
 	ap_uint<32> dma_length;
 	ap_uint<24> psn;
 	ap_uint<1>  host;
+	// telconic: number of write commands before this request, and ACKs, which
+	// must stay behind the READ responses before them
+	ap_uint<22> wrCnt;
+	bool		isAck;
 	
 	readRequest() {}
-	readRequest(ap_uint<24> qpn, ap_uint<64> vaddr, ap_uint<32> len, ap_uint<24> psn)
-//		:qpn(qpn), vaddr(vaddr), dma_length(len), psn(psn) {}
-		:qpn(qpn), vaddr(vaddr), dma_length(len), psn(psn), host(1) {}
+	readRequest(ackEvent ev)
+		:qpn(ev.qpn), vaddr(0), dma_length(0), psn(ev.psn), host(0), wrCnt(0), isAck(true) {}
+	readRequest(ap_uint<24> qpn, ap_uint<64> vaddr, ap_uint<32> len, ap_uint<24> psn, ap_uint<22> wrCnt)
+		:qpn(qpn), vaddr(vaddr), dma_length(len), psn(psn), host(1), wrCnt(wrCnt), isAck(false) {}
 };
 
 struct fwdPolicy
@@ -180,14 +200,15 @@ struct memCmdInternal
 	ap_uint<1>  host;
     ap_uint<1>  sync;
     ap_uint<6>  offs;
+	ap_uint<22> wrCnt; // telconic: see readRequest
 	memCmdInternal() {}
 	memCmdInternal(ibOpCode op, ap_uint<16> qpn, ap_uint<64> addr, ap_uint<32> len, ap_uint<1> host)
-		: op_code(op), qpn(qpn), addr(addr), len(len), host(host), sync(1), offs(0) {}
+		: op_code(op), qpn(qpn), addr(addr), len(len), host(host), sync(1), offs(0), wrCnt(0) {}
     memCmdInternal(ibOpCode op, ap_uint<16> qpn, ap_uint<64> addr, ap_uint<32> len, ap_uint<1> host, ap_uint<1> sync, ap_uint<6> offs)
-		: op_code(op), qpn(qpn), addr(addr), len(len), host(host), sync(sync), offs(offs) {}
+		: op_code(op), qpn(qpn), addr(addr), len(len), host(host), sync(sync), offs(offs), wrCnt(0) {}
     // TODO: need to set some default value?
     memCmdInternal(ap_uint<16> qpn, ap_uint<64> addr, ap_uint<32> len)
-        : qpn(qpn), addr(addr), len(len), host(1), sync(1) {}
+        : qpn(qpn), addr(addr), len(len), host(1), sync(1), offs(0), wrCnt(0) {}
 };
 
 /* Mem command */
@@ -203,10 +224,11 @@ struct memCmd
 	ap_uint<1>  actv;
 	ap_uint<1>  host;
 	ap_uint<6>  offs;
+	ap_uint<22> wrCnt; // telconic: see readRequest
 
 	memCmd() {}
-	memCmd(ibOpCode op_code, ap_uint<16> qpn, ap_uint<1> lst, ap_uint<64> addr, ap_uint<28> len, ap_uint<1> actv, ap_uint<1> host, ap_uint<6> offs)
-		:op_code(op_code), qpn(qpn), lst(lst), addr(addr), dst(addr(51,48)), strm(addr(53,52)), len(len), actv(actv), host(host), offs(offs) {}
+	memCmd(ibOpCode op_code, ap_uint<16> qpn, ap_uint<1> lst, ap_uint<64> addr, ap_uint<28> len, ap_uint<1> actv, ap_uint<1> host, ap_uint<6> offs, ap_uint<22> wrCnt = 0)
+		:op_code(op_code), qpn(qpn), lst(lst), addr(addr), dst(addr(51,48)), strm(addr(53,52)), len(len), actv(actv), host(host), offs(offs), wrCnt(wrCnt) {}
 };
 
 /* TX */
@@ -259,20 +281,6 @@ struct ackMeta
 };
 
 /* Event */
-struct ackEvent
-{
-	ap_uint<24> qpn;
-	ap_uint<24>	psn;
-	bool		validPsn;
-	bool		isNak;
-	ackEvent() {}
-	ackEvent(ap_uint<24> qpn)
-		:qpn(qpn), psn(0), validPsn(false), isNak(false) {}
-	ackEvent(ap_uint<24> qpn, bool nak)
-			:qpn(qpn), psn(0), validPsn(false), isNak(nak) {}
-	ackEvent(ap_uint<24> qp, ap_uint<24> psn, bool nak)
-			:qpn(qp), psn(psn), validPsn(true), isNak(nak) {}
-};
 
 //TODO create readEvent
 //TODO event for writes addr + len, no psn
