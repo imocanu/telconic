@@ -51,6 +51,8 @@ module telconic_roce_engine
     input  telconic_pkg::rq_wqe_t     s_rq,
     input  wire logic                 s_rq_valid,
     output wire logic                 s_rq_ready,
+    // per QP: room for WQ_BURST more receive buffers
+    output wire logic [2**telconic_pkg::RQ_QP_W-1:0] rq_room,
 
     output telconic_pkg::cqe_t        m_cq,
     output wire logic                 m_cq_valid,
@@ -127,6 +129,7 @@ bridge_inst (
     .s_rq(s_rq),
     .s_rq_valid(s_rq_valid),
     .s_rq_ready(s_rq_ready),
+    .rq_room(rq_room),
     .m_cq(m_cq),
     .m_cq_valid(m_cq_valid),
     .m_cq_ready(m_cq_ready),
@@ -264,6 +267,7 @@ assign stat_psn_drop = '0;
 assign stat_retrans = '0;
 
 assign s_rq_ready = 1'b1;
+assign rq_room = '1;
 assign stat_rq_post_refused = s_rq_valid;
 assign stat_rq_no_buf = 1'b0;
 assign stat_rx_unsupported = 1'b0;

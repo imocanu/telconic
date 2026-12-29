@@ -60,6 +60,8 @@ module telconic_roce_rq #(
     input  telconic_pkg::rq_wqe_t   s_rq,
     input  wire logic               s_rq_valid,
     output wire logic               s_rq_ready,
+    // per QP: room for WQ_BURST more buffers, two cycles after the last one was posted
+    output wire logic [2**QP_W-1:0] rq_room,
 
     telconic_axis_if.snk            s_axis_rx,
     telconic_axis_if.src            m_axis_rx,
@@ -143,6 +145,18 @@ wire [DEPTH_W:0] post_ptr = post_ptr_reg[post_qp];
 wire             post_ok = s_rq.qpn[15:QP_W] == 0
         && (post_ptr ^ free_ptr_reg[post_qp]) != {1'b1, {DEPTH_W{1'b0}}};
 wire             post = s_rq_valid && s_rq_ready && post_ok;
+
+logic [QPS-1:0] room_reg = '0;
+assign rq_room = room_reg;
+
+always_ff @(posedge clk) begin
+    for (int n = 0; n < QPS; n++) begin
+        room_reg[n] <= (DEPTH_W+1)'(post_ptr_reg[n] - free_ptr_reg[n]) <= (DEPTH_W+1)'(2**DEPTH_W - WQ_BURST);
+    end
+    if (rst) begin
+        room_reg <= '0;
+    end
+end
 
 logic post_refused_reg = 1'b0;
 assign stat_post_refused = post_refused_reg;
