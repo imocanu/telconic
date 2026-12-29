@@ -201,8 +201,28 @@ The value is valid if the opcode of a received message is 3 or 5 (SEND), or 9 or
 
 Result on the AS02MC04 after place and route: 75% of the LUTs, timing met with a margin of
 0.008 ns. The first build missed it by 0.010 ns in the PTP clock of a port, which now limits
-its correction in a separate clock cycle. The next steps need room on this card first.
+its correction in a separate clock cycle.
 VCU118, synthesis only: 11% of the LUTs, estimated margin 0.584 ns.
+
+### Less space on the AS02MC04
+
+Steps 8 to 10 need room, so the RDMA block was made smaller. No feature changed.
+
+- The core keeps the requests that may have to be sent again in a table with 2000 entries.
+  The table read as 0 after a reset, which took a register for each entry and each field.
+  It no longer does. An entry is always written before something points to it, and the
+  pointers are still reset.
+- Also fixed: a reset did not clear the number of packets in flight. A QP that had some at
+  that moment could send fewer packets afterwards, and after a few resets none at all.
+
+| | Before | After |
+|---|---|---|
+| AS02MC04, LUTs after place and route | 122,657 (75%) | 95,354 (59%) |
+| AS02MC04, registers | 194,836 | 172,307 |
+| AS02MC04, timing margin | 0.008 ns | 0.030 ns |
+| VCU118, LUTs, synthesis only | 126,699 (11%) | 98,340 (8%) |
+
+VCU118: estimated margin 0.584 ns, as before.
 
 ## Using it from software
 
@@ -256,6 +276,7 @@ core. It takes about five minutes. Every packet on the link is checked, includin
 | 29 | WRITE and SEND with immediate, 0 bytes to 100 KB |
 | 30 | the same with lost packets, a late buffer, and packets with wrong lengths |
 | 31 | random mix of all requests on two QPs, also with lost packets |
+| 32 | reset with requests in flight, three times |
 | `s` after the number | the same with random stalls on the link |
 
 `tb/cc/run.sh` tests the transmit pacer on its own: rates, order and content of the packets.

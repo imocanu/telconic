@@ -75,8 +75,8 @@ connected back to back in the Vivado simulator, including lost and damaged packe
   16 incoming messages each.
 - IPv4 only, 4096-byte path MTU, up to 4 queue pairs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
-- On the AS02MC04 the design uses 75% of the LUTs and meets timing, with little margin
-  (0.008 ns).
+- On the AS02MC04 the design uses 59% of the LUTs and meets timing, with little margin
+  (0.030 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
 
