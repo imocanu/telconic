@@ -15,6 +15,8 @@
  * 28 to 31 immediate data and requests without data, 32 reset with requests in flight.
  * 33 to 36 completion queues in host memory.
  * 37 to 41 work queues in host memory.
+ * 42 packets of every length, 43 congestion marks and notifications.
+ * +ip=1: all connections over IPv6, +ip=2: QP 1 over IPv6 and QP 2 over IPv4.
  * +stall stops the link at random. SEG_B = 32: staging RAM as with 256-bit PCIe.
  */
 
@@ -42,7 +44,7 @@ int pkts[2] = '{0, 0};
 // index of the packet to drop / damage, counted by pkts; -1: none
 int drop_at[2] = '{-1, -1};
 int bad_at[2] = '{-1, -1};
-// change the opcode of a packet of one beat, with a correct ICRC
+// change the opcode of a packet, with a correct ICRC
 int op_at[2] = '{-1, -1};
 logic [7:0] op_new = 8'h17;
 // the same for the syndrome of an ACK
@@ -53,8 +55,19 @@ logic [23:0] dead_qp[2] = '{0, 0};
 bit drop_read[2] = '{0, 0};
 // stop the link for a while
 bit hold[2] = '{0, 0};
+// mark packets like a congested switch
+bit mark_ce[2] = '{0, 0};
 bit show = 1'b0;
 bit stall = 1'b0;
+
+logic [31:0] crc_table[256];
+
+initial begin
+    for (int i = 0; i < 256; i++) begin
+        crc_table[i] = i;
+        repeat (8) crc_table[i] = crc_table[i][0] ? (crc_table[i] >> 1) ^ 32'hEDB88320 : crc_table[i] >> 1;
+    end
+end
 
 // link: tx[i] -> rx[1-i]
 for (genvar i = 0; i < 2; i++) begin : link
@@ -63,8 +76,13 @@ for (genvar i = 0; i < 2; i++) begin : link
 
     logic first = 1'b1;
     logic dead_reg = 1'b0;
-    wire  read_data = tx[i].tdata[28*8 +: 8] >= 8'h0D && tx[i].tdata[28*8 +: 8] <= 8'h10;
-    wire  dead = first ? (drop_read[i] && read_data) || dead_qp[i] != 0 && {tx[i].tdata[33*8 +: 8], tx[i].tdata[34*8 +: 8], tx[i].tdata[35*8 +: 8]} == dead_qp[i] : dead_reg;
+    // the BTH follows the UDP header
+    wire       v6 = tx[i].tdata[7:4] == 4'd6;
+    wire [7:0] op = v6 ? tx[i].tdata[48*8 +: 8] : tx[i].tdata[28*8 +: 8];
+    wire [23:0] dqp = v6 ? {tx[i].tdata[53*8 +: 8], tx[i].tdata[54*8 +: 8], tx[i].tdata[55*8 +: 8]}
+            : {tx[i].tdata[33*8 +: 8], tx[i].tdata[34*8 +: 8], tx[i].tdata[35*8 +: 8]};
+    wire  read_data = op >= 8'h0D && op <= 8'h10;
+    wire  dead = first ? (drop_read[i] && read_data) || dead_qp[i] != 0 && dqp == dead_qp[i] : dead_reg;
     always @(posedge clk) if (!rst && tx[i].tvalid && tx[i].tready) begin
         first <= tx[i].tlast;
         dead_reg <= dead;
@@ -73,8 +91,34 @@ for (genvar i = 0; i < 2; i++) begin : link
     wire drop = pkts[i] == drop_at[i] || dead;
     wire bad = pkts[i] == bad_at[i] && tx[i].tlast;
 
-    assign rx[1-i].tdata  = pkts[i] == op_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 28, op_new) :
-            pkts[i] == syn_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 40, 8'h62) : tx[i].tdata ^ 512'(bad);
+    // Change one byte of the first beat. The ICRC changes by the CRC of the difference,
+    // with zeros up to its end; it may be in the next beat.
+    wire       chg = pkts[i] == op_at[i] || pkts[i] == syn_at[i];
+    wire [7:0] chg_val = pkts[i] == op_at[i] ? op_new : 8'h62;
+    int          chg_at, chg_end;
+    logic [31:0] delta, delta_reg = '0;
+    logic [511:0] d;
+
+    always_comb begin
+        chg_at = (pkts[i] == op_at[i] ? 28 : 40) + (v6 ? 20 : 0);
+        chg_end = tx[i].tlast ? $countones(tx[i].tkeep) - 4 : 64;
+        d = tx[i].tdata ^ 512'(bad);
+        delta = first ? crc_table[d[chg_at*8 +: 8] ^ chg_val] : delta_reg;
+        for (int k = first ? chg_at+1 : 0; k < chg_end; k++) delta = (delta >> 8) ^ crc_table[delta[7:0]];
+        if (chg && first) d[chg_at*8 +: 8] = chg_val;
+        if (chg && tx[i].tlast) d[chg_end*8 +: 32] ^= delta;
+        // what routers change; the ICRC must not notice. A flow label of 44 looks like the
+        // length of an IPv4 packet without data.
+        if (first && v6) begin
+            {d[1*8 +: 4], d[2*8 +: 8], d[3*8 +: 8]} = tx[i].tlast || pkts[i] % 3 == 0 ? 20'd44 : 20'(pkts[i] * 'h13579);
+            d[7*8 +: 8] = 8'd61;
+            if (mark_ce[i]) d[1*8+4 +: 2] = 2'b11;
+        end else if (first && mark_ce[i]) d[1*8 +: 2] = 2'b11;
+    end
+
+    always @(posedge clk) if (tx[i].tvalid && tx[i].tready) delta_reg <= delta;
+
+    assign rx[1-i].tdata  = d;
     // the Ethernet MAC makes the shortest frame longer: 60 - 14 bytes
     assign rx[1-i].tkeep  = tx[i].tkeep | (first ? 64'h3FFFFFFFFFFF : 64'h0);
     assign rx[1-i].tstrb  = rx[1-i].tkeep;
@@ -111,61 +155,69 @@ function automatic void fail(input string s);
     end
 endfunction
 
-logic [31:0] crc_table[256];
-
-initial begin
-    for (int i = 0; i < 256; i++) begin
-        crc_table[i] = i;
-        repeat (8) crc_table[i] = crc_table[i][0] ? (crc_table[i] >> 1) ^ 32'hEDB88320 : crc_table[i] >> 1;
-    end
-end
-
-function automatic logic [511:0] new_byte(input logic [511:0] d, input logic [63:0] keep, input int at, input logic [7:0] v);
-    logic [31:0] crc;
-    int n;
-    n = $countones(keep);
-    d[at*8 +: 8] = v;
-    crc = 32'hFFFFFFFF;
-    for (int k = -8; k < n-4; k++) begin
-        logic [7:0] b;
-        b = (k < 0 || k == 1 || k == 8 || k == 10 || k == 11 || k == 26 || k == 27 || k == 32) ? 8'hFF : d[k*8 +: 8];
-        crc = (crc >> 8) ^ crc_table[8'(crc) ^ b];
-    end
-    d[(n-4)*8 +: 32] = ~crc;
-    return d;
-endfunction
-
-// IPv4, UDP and BTH fields, and the ICRC (RoCEv2 annex A17)
+// IP, UDP and BTH fields, and the ICRC (RoCEv2 annex A17)
 // immediate data on the link: of the last packet of node 0 that had some
 logic [31:0] wire_imm = 0;
 int zero_pkts = 0;
+int v6_pkts = 0;
+int cnps = 0;
 
 function automatic void check_packet(input int i, ref byte unsigned p[$]);
-    int n, len, ulen;
-    logic [31:0] crc, got;
+    int n, h, ulen;
+    bit v6;
+    logic [31:0] crc, got, me, other;
+    logic [127:0] src, dst;
     n = p.size();
-    if (n < 44) begin
+    v6 = n > 0 && p[0][7:4] == 4'd6;
+    h = v6 ? 40 : 20;
+    if (n < h + 24) begin
         fail($sformatf("node %0d sent %0d bytes", i, n));
         return;
     end
-    len = {p[2], p[3]};
-    ulen = {p[24], p[25]};
-    if (show) $display("  %0d->%0d op %h qp %h psn %h, %0d bytes", i, 1-i, p[28],
-        {p[33], p[34], p[35]}, {p[37], p[38], p[39]}, n);
-    if (p[0] != 8'h45 || p[9] != 8'd17 || len != n || ulen != n-20 || {p[22], p[23]} != ROCE_UDP_PORT)
-        fail($sformatf("node %0d: bad header: %h, IP length %0d, UDP length %0d, sent %0d", i, p[0], len, ulen, n));
-    if ({p[12], p[13], p[14], p[15]} != (i ? IP1 : IP0) || {p[16], p[17], p[18], p[19]} != (i ? IP0 : IP1))
-        fail($sformatf("node %0d: bad IP addresses %h -> %h", i, {p[12], p[13], p[14], p[15]}, {p[16], p[17], p[18], p[19]}));
+    ulen = {p[h+4], p[h+5]};
+    if (show) $display("  %0d->%0d IPv%0d op %h qp %h psn %h, %0d bytes", i, 1-i, p[0][7:4], p[h+8],
+        {p[h+13], p[h+14], p[h+15]}, {p[h+17], p[h+18], p[h+19]}, n);
+    me = i ? IP1 : IP0;
+    other = i ? IP0 : IP1;
+    if (v6 != n0.qp_v6(int'({p[h+13], p[h+14], p[h+15]}))) fail($sformatf("node %0d: IPv%0d packet to QP %0d", i, p[0][7:4], p[h+15]));
+    if (ulen != n-h || {p[h+2], p[h+3]} != ROCE_UDP_PORT)
+        fail($sformatf("node %0d: bad UDP header: length %0d, port %0d, sent %0d", i, ulen, {p[h+2], p[h+3]}, n));
+    src = '0;
+    dst = '0;
+    if (v6) begin
+        v6_pkts++;
+        if (p[0] != 8'h60 && p[h+8] != 8'h81 || {p[4], p[5]} != 16'(n-40) || p[6] != 8'd17 || p[7] < 8'd2 || {p[1][3:0], p[2], p[3]} != 0
+                || {p[46], p[47]} != 0)
+            fail($sformatf("node %0d: bad IPv6 header: %h%h%h%h length %0d next %0d hops %0d UDP checksum %h", i, p[0], p[1], p[2], p[3],
+                {p[4], p[5]}, p[6], p[7], {p[46], p[47]}));
+        for (int k = 0; k < 16; k++) begin
+            src = {src[119:0], p[8+k]};
+            dst = {dst[119:0], p[24+k]};
+        end
+        if (src != n0.ip6(me) || dst != n0.ip6(other)) fail($sformatf("node %0d: bad IPv6 addresses %h -> %h", i, src, dst));
+    end else begin
+        if (p[0] != 8'h45 || p[9] != 8'd17 || {p[2], p[3]} != 16'(n))
+            fail($sformatf("node %0d: bad header: %h, IP length %0d, sent %0d", i, p[0], {p[2], p[3]}, n));
+        if ({p[12], p[13], p[14], p[15]} != me || {p[16], p[17], p[18], p[19]} != other)
+            fail($sformatf("node %0d: bad IP addresses %h -> %h", i, {p[12], p[13], p[14], p[15]}, {p[16], p[17], p[18], p[19]}));
+    end
     crc = 32'hFFFFFFFF;
     for (int k = -8; k < n-4; k++) begin
         logic [7:0] b;
-        // masked: TOS, TTL, IP and UDP checksums, BTH resv8a
-        b = (k < 0 || k == 1 || k == 8 || k == 10 || k == 11 || k == 26 || k == 27 || k == 32) ? 8'hFF : p[k];
+        // masked: TOS, TTL, IP and UDP checksums, or traffic class, flow label, hop limit
+        // and UDP checksum; BTH resv8a
+        b = k < 0 ? 8'hFF : p[k];
+        if (k == h+6 || k == h+7 || k == h+12) b = 8'hFF;
+        if (v6) begin
+            if (k == 0) b = 8'h6F;
+            if (k inside {1, 2, 3, 7}) b = 8'hFF;
+        end else if (k inside {1, 8, 10, 11}) b = 8'hFF;
         crc = (crc >> 8) ^ crc_table[8'(crc) ^ b];
     end
-    if (i == 0 && p[28] inside {8'h03, 8'h05, 8'h09}) wire_imm = {p[40], p[41], p[42], p[43]};
-    if (i == 0 && p[28] == 8'h0B) wire_imm = {p[56], p[57], p[58], p[59]};
-    if (n == 44) zero_pkts++;
+    if (i == 0 && p[h+8] inside {8'h03, 8'h05, 8'h09}) wire_imm = {p[h+20], p[h+21], p[h+22], p[h+23]};
+    if (i == 0 && p[h+8] == 8'h0B) wire_imm = {p[h+36], p[h+37], p[h+38], p[h+39]};
+    if (n == h + 24) zero_pkts++;
+    if (p[h+8] == 8'h81) cnps++;
     crc = ~crc;
     got = {p[n-1], p[n-2], p[n-3], p[n-4]};
     if (crc != got) fail($sformatf("node %0d: ICRC %h, expected %h", i, got, crc));
@@ -553,14 +605,16 @@ initial begin
     show = $test$plusargs("show");
     stall = $test$plusargs("stall");
     if (!$value$plusargs("part=%d", part)) part = 0;
+    if (!$value$plusargs("ip=%d", n0.ip_mode)) n0.ip_mode = 0;
+    n1.ip_mode = n0.ip_mode;
     repeat (50) @(posedge clk);
     rst <= 1'b0;
     repeat (300) @(posedge clk);
 
     n0.rd(16'h0008, v);
     if (!v[8]) fail("the RoCE engine is missing");
-    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
-    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    n0.set_ip(IP0);
+    n1.set_ip(IP1);
     // QP 2 wraps around the largest PSN
     n0.setup_qp(1, IP1, 24'h001000, 24'h002000);
     n1.setup_qp(1, IP0, 24'h002000, 24'h001000);
@@ -1141,7 +1195,7 @@ initial begin
     $display("%-4s 40 requests without data", errors == e0 ? "ok" : "FAIL");
     n0.counter(7, c);
     if (c != 0) fail($sformatf("%0d packets sent again", c));
-    if (zero_pkts == 0) fail("no packet of 44 bytes was sent");
+    if (zero_pkts == 0) fail("no packet without data was sent");
     xfer("READ afterwards", 1, 1, 20000);
     end
 
@@ -1260,8 +1314,8 @@ initial begin
         dead_qp[0] = 0;
         // the free list of the core is filled again: one entry per cycle
         repeat (300) @(posedge clk);
-        n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
-        n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+        n0.set_ip(IP0);
+        n1.set_ip(IP1);
         n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
         n0.setup_qp(1, IP1, 24'h100000 + j, 24'h200000);
         n1.setup_qp(1, IP0, 24'h200000, 24'h100000 + j);
@@ -1419,8 +1473,8 @@ initial begin
     repeat (50) @(posedge clk);
     rst <= 1'b0;
     repeat (3000) @(posedge clk);
-    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
-    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    n0.set_ip(IP0);
+    n1.set_ip(IP1);
     n0.setup_qp(1, IP1, 24'h100000, 24'h200000);
     n1.setup_qp(1, IP0, 24'h200000, 24'h100000);
     repeat (300) @(posedge clk);
@@ -1683,8 +1737,8 @@ initial begin
     check_wq("after a reset", 0, 0, 1, 0, 0, 0);
     n0.wq_log2 = '{default: 0};
     n1.wq_log2 = '{default: 0};
-    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
-    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    n0.set_ip(IP0);
+    n1.set_ip(IP1);
     n0.setup_qp(1, IP1, 24'h100000, 24'h200000);
     n1.setup_qp(1, IP0, 24'h200000, 24'h100000);
     repeat (300) @(posedge clk);
@@ -1694,6 +1748,46 @@ initial begin
     send("SEND after a reset, from host memory", 1, 5000);
     end
 
+    if (part == 42) begin
+    // the end of the packet moves through all bytes of the last beat, in both directions
+    for (int j = 1; j <= 70; j++) xfer("WRITE", 0, 1, 1 + j*2 - j%2);
+    for (int j = 1; j <= 70; j++) xfer("READ", 1, 1, 1 + j*2 - j%2);
+    for (int j = 0; j <= 34; j++) imm("", j%2, 1, 4*j);
+    for (int j = 0; j <= 34; j++) send("SEND", 1, 4*j + 1);
+    for (int j = 4028; j <= 4096; j += 4) xfer("WRITE", 0, 1, j);
+    n0.counter(7, c);
+    n1.counter(7, c2);
+    if (c + c2 != 0) fail($sformatf("%0d packets sent again", c + c2));
+    n0.counter(5, c);
+    n1.counter(5, c2);
+    if (c + c2 != 0) fail($sformatf("%0d ICRC errors", c + c2));
+    end
+
+    if (part == 43) begin
+    // node 1 gets marked packets and answers with CNPs, on both QPs
+    for (int q = 1; q <= 2; q++) begin
+        int ce0, ce1, tx0, tx1, rx0, rx1;
+        e0 = errors;
+        n1.wr(16'h0600, 1);
+        n1.wr(16'h0624, 1);
+        n1.counter(11, ce0); n1.counter(12, tx0); n0.counter(13, rx0);
+        c = cnps;
+        mark_ce[0] = 1;
+        xfer("WRITE, marked", 0, 16'(q), 40000);
+        mark_ce[0] = 0;
+        #5us;
+        n1.counter(11, ce1); n1.counter(12, tx1); n0.counter(13, rx1);
+        if (ce1 - ce0 != 10) fail($sformatf("%0d marks counted, expected 10", ce1 - ce0));
+        if (tx1 == tx0 || tx1 - tx0 != cnps - c || rx1 - rx0 != tx1 - tx0)
+            fail($sformatf("CNPs: %0d sent, %0d on the link, %0d received", tx1 - tx0, cnps - c, rx1 - rx0));
+        xfer("WRITE, not marked", 0, 16'(q), 40000);
+        #5us;
+        if (cnps - c != tx1 - tx0) fail("CNP without a mark");
+        $display("%-4s %0d CNPs on QP %0d", errors == e0 ? "ok" : "FAIL", tx1 - tx0, q);
+    end
+    end
+
+    if ((v6_pkts != 0) != (n0.ip_mode != 0)) fail($sformatf("%0d IPv6 packets", v6_pkts));
     if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");
     if (n0.null_access + n1.null_access != 0) fail("DMA to address 0");
     $display("%0d and %0d packets sent", pkts[0], pkts[1]);

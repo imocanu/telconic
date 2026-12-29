@@ -89,7 +89,7 @@ always_ff @(posedge clk) begin
     case (state_reg)
         ST_RUN: begin
             if (s_tvalid && s_tready) begin
-                sh_data_reg <= s_tdata | (first_reg ? ICRC_MASK : '0);
+                sh_data_reg <= s_tdata | (first_reg ? icrc_mask(s_tdata) : '0);
                 sh_cnt_reg <= in_words;
                 first_reg <= s_tlast;
                 if (first_reg) begin

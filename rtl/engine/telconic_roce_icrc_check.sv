@@ -4,11 +4,11 @@
  *
  * The RoCE core does not check the ICRC. A packet is stored here until its
  * last byte was checked; a wrong one is dropped and counted, and the sender
- * repeats it like a lost packet. IPv4 without options, which is all the core
- * takes; anything else fails the check. Packets longer than MAX_BEATS are
+ * repeats it like a lost packet. IPv4 without options or IPv6 without extension
+ * headers; anything else fails the check. Packets longer than MAX_BEATS are
  * dropped as well.
  *
- * The shortest packet, a SEND without data, is shorter than an Ethernet frame
+ * The shortest IPv4 packet, a SEND without data, is shorter than an Ethernet frame
  * may be. The bytes added to the frame are removed here.
  *
  * 16 bytes are checked per cycle (32 Gbit/s at 250 MHz), the last 0 to 12 bytes
@@ -72,8 +72,9 @@ assign s_axis.tready = !last_reg && !eval_reg && (sh_cnt_reg == 0 || sh_cnt_reg 
 
 wire accept = s_axis.tvalid && s_axis.tready;
 
-// IPv4, UDP, BTH and ICRC: 44 bytes, 46 with the padding. The others are longer.
-wire in_padded = first_reg && s_axis.tlast && s_axis.tdata[2*8 +: 16] == {8'd44, 8'd0};
+// IPv4, UDP, BTH and ICRC: 44 bytes, 46 with the padding. The others are longer, and
+// so is IPv6, which has the flow label in the place of the length.
+wire in_padded = first_reg && s_axis.tlast && s_axis.tdata[7:4] == 4'd4 && s_axis.tdata[2*8 +: 16] == {8'd44, 8'd0};
 wire [KEEP_W-1:0] in_keep = in_padded ? s_axis.tkeep & KEEP_W'({44{1'b1}}) : s_axis.tkeep;
 
 logic [4:0] in_words;
@@ -108,7 +109,7 @@ always_ff @(posedge clk) begin
     end
 
     if (accept) begin
-        sh_data_reg <= s_axis.tdata | (first_reg ? ICRC_MASK : '0);
+        sh_data_reg <= s_axis.tdata | (first_reg ? icrc_mask(s_axis.tdata) : '0);
         sh_cnt_reg <= in_words;
         last_reg <= s_axis.tlast;
         first_reg <= s_axis.tlast;

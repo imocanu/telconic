@@ -6,4 +6,6 @@ telconic_roce_sq_gate.sv
 telconic_roce_icrc_check.sv
 telconic_roce_rx_adjust.sv
 telconic_roce_rq.sv
+telconic_roce_ip6_rx.sv
+telconic_roce_ip6_tx.sv
 telconic_roce_bridge.sv
