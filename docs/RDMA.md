@@ -304,7 +304,9 @@ New registers:
 | Counter 25 | queues stopped by an error |
 
 Result on the AS02MC04 after place and route: 100,690 LUTs (62%), no more block RAMs, timing met
-with a margin of 0.009 ns.
+with a margin of 0.009 ns. Place and route with a target that is 0.1 ns stricter
+(`vivado/tighten.tcl`) raised it to 0.070 ns. Builds differ: another one with
+the same target reached 0.153 ns.
 VCU118, synthesis only: 9% of the LUTs, estimated margin 0.584 ns.
 
 ## Using it from software

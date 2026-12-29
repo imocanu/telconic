@@ -20,6 +20,10 @@ if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} {
 
 # more placement and routing effort: the 25G MACs run at 402.8 MHz
 set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
+# place and route for some margin, report the real timing
+set hooks [file dirname [file normalize [info script]]]
+set_property STEPS.PLACE_DESIGN.TCL.PRE $hooks/tighten.tcl [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST $hooks/relax.tcl [get_runs impl_1]
 # .bin: for the configuration flash
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]
 reset_run impl_1
