@@ -386,7 +386,12 @@ logic [SAMPLE_ACC_W-1:0] sample_acc_sync_reg = '0;
 logic sample_acc_sync_valid_reg = '0;
 
 logic [PHASE_ACC_W-1:0] dst_err_int_reg = '0, dst_err_int_next;
-logic [1:0] dst_ovf;
+
+// telconic: the sums are stored and limited in the next cycle. Samples are many
+// cycles apart, so nothing changes in between.
+logic [PHASE_ACC_W+2-1:0] dst_err_int_sum_reg = '0, dst_err_int_sum_next;
+logic [PHASE_ACC_W+2-1:0] dst_phase_inc_sum_reg = '0, dst_phase_inc_sum_next;
+logic dst_sum_valid_reg = 1'b0;
 
 logic [DST_SYNC_LOCK_W-1:0] dst_sync_lock_count_reg = '0, dst_sync_lock_count_next;
 logic dst_sync_locked_reg = 1'b0, dst_sync_locked_next;
@@ -404,6 +409,26 @@ always_comb begin
 
     dst_gain_sel_next = dst_gain_sel_reg;
 
+    dst_err_int_sum_next = dst_err_int_sum_reg;
+    dst_phase_inc_sum_next = dst_phase_inc_sum_reg;
+
+    if (dst_sum_valid_reg) begin
+        // saturate. Sign bit set: underflow across zero; only the carry bit set: overflow
+        dst_err_int_next = dst_err_int_sum_reg[PHASE_ACC_W-1:0];
+        if (dst_err_int_sum_reg[PHASE_ACC_W+1]) begin
+            dst_err_int_next = '0;
+        end else if (dst_err_int_sum_reg[PHASE_ACC_W]) begin
+            dst_err_int_next = '1;
+        end
+
+        dst_phase_inc_next = dst_phase_inc_sum_reg[PHASE_ACC_W-1:0];
+        if (dst_phase_inc_sum_reg[PHASE_ACC_W+1]) begin
+            dst_phase_inc_next = '0;
+        end else if (dst_phase_inc_sum_reg[PHASE_ACC_W]) begin
+            dst_phase_inc_next = '1;
+        end
+    end
+
     if (sample_acc_sync_valid_reg) begin
         // updated sampled dst_phase error
 
@@ -420,35 +445,17 @@ always_comb begin
             default: dst_gain_sel_next = 1'b0;
         endcase
 
-        // time integral of error
+        // time integral of error, and output
         case (dst_gain_sel_reg && !dst_sync_locked_reg)
-            1'd0: {dst_ovf, dst_err_int_next} = $signed({1'b0, dst_err_int_reg}) + (PHASE_ACC_W+2)'($signed(sample_acc_sync_reg));
-            1'd1: {dst_ovf, dst_err_int_next} = $signed({1'b0, dst_err_int_reg}) + (PHASE_ACC_W+2)'($signed(sample_acc_sync_reg) * 2**5);
+            1'd0: begin
+                dst_err_int_sum_next = $signed({1'b0, dst_err_int_reg}) + (PHASE_ACC_W+2)'($signed(sample_acc_sync_reg));
+                dst_phase_inc_sum_next = $signed({1'b0, dst_err_int_reg}) + ($signed(sample_acc_sync_reg) * 2**5);
+            end
+            1'd1: begin
+                dst_err_int_sum_next = $signed({1'b0, dst_err_int_reg}) + (PHASE_ACC_W+2)'($signed(sample_acc_sync_reg) * 2**5);
+                dst_phase_inc_sum_next = $signed({1'b0, dst_err_int_reg}) + ($signed(sample_acc_sync_reg) * 2**9);
+            end
         endcase
-
-        // saturate
-        if (dst_ovf[1]) begin
-            // sign bit set indicating underflow across zero; saturate to zero
-            dst_err_int_next = '0;
-        end else if (dst_ovf[0]) begin
-            // sign bit clear but carry bit set indicating overflow; saturate to all 1
-            dst_err_int_next = '1;
-        end
-
-        // compute output
-        case (dst_gain_sel_reg && !dst_sync_locked_reg)
-            1'd0: {dst_ovf, dst_phase_inc_next} = $signed({1'b0, dst_err_int_reg}) + ($signed(sample_acc_sync_reg) * 2**5);
-            1'd1: {dst_ovf, dst_phase_inc_next} = $signed({1'b0, dst_err_int_reg}) + ($signed(sample_acc_sync_reg) * 2**9);
-        endcase
-
-        // saturate
-        if (dst_ovf[1]) begin
-            // sign bit set indicating underflow across zero; saturate to zero
-            dst_phase_inc_next = '0;
-        end else if (dst_ovf[0]) begin
-            // sign bit clear but carry bit set indicating overflow; saturate to all 1
-            dst_phase_inc_next = '1;
-        end
 
         // locked status
         if (dst_gain_sel_reg == 1'd0) begin
@@ -550,6 +557,9 @@ always_ff @(posedge clk) begin
     end
 
     dst_err_int_reg <= dst_err_int_next;
+    dst_err_int_sum_reg <= dst_err_int_sum_next;
+    dst_phase_inc_sum_reg <= dst_phase_inc_sum_next;
+    dst_sum_valid_reg <= sample_acc_sync_valid_reg;
 
     dst_sync_lock_count_reg <= dst_sync_lock_count_next;
     dst_sync_locked_reg <= dst_sync_locked_next;
@@ -563,6 +573,7 @@ always_ff @(posedge clk) begin
         dst_update_reg <= 1'b0;
 
         dst_err_int_reg <= 0;
+        dst_sum_valid_reg <= 1'b0;
 
         dst_sync_lock_count_reg <= 0;
         dst_sync_locked_reg <= 1'b0;
