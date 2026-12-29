@@ -29,6 +29,7 @@ network ─ DCQCN ─ ICRC check ─ receive queue check ─ RoCE core ─ ICRC 
 | Limits packets in flight, error state of the QPs | `rtl/engine/roce/telconic_roce_flow.sv` |
 | ICRC check (receive) and insert (transmit) | `rtl/engine/telconic_roce_icrc_check.sv`, `telconic_roce_icrc_insert.sv` |
 | Receive queues, filter in front of the core | `rtl/engine/telconic_roce_rq.sv` |
+| Removes immediate data, fills packets without data | `rtl/engine/telconic_roce_rx_adjust.sv` |
 | Connects the core to telconic | `rtl/engine/telconic_roce_bridge.sv` |
 | RoCE core (C++, Vitis HLS) | `hls/` |
 | Congestion control (DCQCN), transmit pacer | `rtl/cc/` |
@@ -166,13 +167,52 @@ Result on the AS02MC04 after place and route: 72% of the LUTs, timing met with a
 0.025 ns.
 VCU118, synthesis only: 10% of the LUTs, estimated margin 0.584 ns.
 
+### Step 7: immediate data and messages without data
+
+**Immediate data** is a 32-bit value that travels with a message and arrives in its
+completion.
+
+- Two new requests: WRITE with immediate (SQ opcode 3) and SEND with immediate (4). The value
+  goes into `SQ[6]`.
+- A WRITE with immediate also takes a receive buffer on the other side. The buffer stays empty
+  (its address and length are not used); the completion has the number of bytes written.
+  Without a buffer the last packet is dropped and the sender repeats it, like a SEND.
+- The core sends the value. On the receiving side `telconic_roce_rq` stores it with the
+  buffer, and `telconic_roce_rx_adjust` removes it before the core sees the packet.
+
+**Messages without data**: WRITE, READ and SEND now accept length 0. Their addresses are not
+used, and memory regions do not matter for them.
+
+Problems found on the way, all fixed:
+
+- A WRITE without data from any remote host stopped the core for good.
+- A READ without data got no answer, and the two sides then counted packets differently.
+- A SEND without data is shorter than the shortest Ethernet frame. The bytes that the
+  Ethernet MAC adds would have made its ICRC look wrong; the ICRC check now removes them.
+- Packets with a length that does not fit their opcode are dropped and counted as unsupported.
+
+New registers:
+
+| Register | Use |
+|---|---|
+| `0x030C` `CQ_IMM` | immediate data, of the entry read last with `CQ_POP` |
+
+The value is valid if the opcode of a received message is 3 or 5 (SEND), or 9 or 11 (WRITE).
+
+Result on the AS02MC04 after place and route: 75% of the LUTs, timing met with a margin of
+0.008 ns. The first build missed it by 0.010 ns in the PTP clock of a port, which now limits
+its correction in a separate clock cycle. The next steps need room on this card first.
+VCU118, synthesis only: 11% of the LUTs, estimated margin 0.584 ns.
+
 ## Using it from software
 
 1. Set the local address, the neighbor entry and, if wanted, the memory regions.
 2. Write the QP context, then the connection. The QP context empties the receive queue.
-3. Post receive buffers (DMA addresses) before the other side sends.
+3. Post receive buffers (DMA addresses) before the other side sends. A WRITE with immediate
+   needs one too.
 4. Post requests to the SQ.
-5. Read `CQ_POP` until `CQ_COUNT` is 0. After an entry with the `received` bit, read `CQ_LEN`.
+5. Read `CQ_POP` until `CQ_COUNT` is 0. After an entry with the `received` bit, read `CQ_LEN`
+   and, if its opcode has immediate data, `CQ_IMM`.
 
 Buffers are used in the order they were posted, so software keeps its own list per QP.
 
@@ -189,7 +229,7 @@ A failure without a signaled request gives no completion and no interrupt. It on
 ## Tests
 
 `tb/rdma/run.sh` connects two RDMA blocks back to back in the Vivado simulator, with the real
-core. It takes about two minutes. Every packet on the link is checked, including its ICRC.
+core. It takes about five minutes. Every packet on the link is checked, including its ICRC.
 
 | Parts | What they test |
 |---|---|
@@ -212,6 +252,10 @@ core. It takes about two minutes. Every packet on the link is checked, including
 | 24 | READs and WRITEs mixed, nothing lost: nothing may be repeated |
 | 25 | READ and WRITE in opposite directions on one QP |
 | 26 | READ data never arrives, WRITEs are acknowledged |
+| 28 | WRITE, READ and SEND without data |
+| 29 | WRITE and SEND with immediate, 0 bytes to 100 KB |
+| 30 | the same with lost packets, a late buffer, and packets with wrong lengths |
+| 31 | random mix of all requests on two QPs, also with lost packets |
 | `s` after the number | the same with random stalls on the link |
 
 `tb/cc/run.sh` tests the transmit pacer on its own: rates, order and content of the packets.
@@ -221,11 +265,13 @@ Nothing has run on a real card yet.
 ## Known limits
 
 - IPv4 only, 4096-byte path MTU. The retransmission buffer covers 4 QPs.
-- SEND: no immediate data and no messages without data. There is no RNR NAK, so a sender
-  finds out about a missing buffer only through its timeout: about 0.6 ms for the first three
-  attempts, about 40 ms for the later ones.
+- There is no RNR NAK, so the sender of a SEND or a WRITE with immediate finds out about a
+  missing buffer only through its timeout: about 0.6 ms for the first three attempts, about
+  40 ms for the later ones.
 - With the default settings a QP fails after about 0.4 seconds without an answer. If more
   than 16 of its packets are waiting, requests for other QPs wait behind them until then.
+- If a memory region blocks a WRITE with immediate, the receiver still gets a completion
+  without an error. Only counter 17 shows it.
 - ACKs wait behind READ data for all QPs, so long READs delay the completion of WRITEs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - The remote key (`r_key`) of incoming requests is not checked. Any connected host can use
@@ -237,7 +283,6 @@ RTL, in the suggested order:
 
 | Step | Why |
 |---|---|
-| 7. Immediate data and messages without data | Used by common RDMA software. |
 | 8. Completion queues in host memory, more than one | Faster than reading registers, expected by the driver. |
 | 9. Work queues in host memory with doorbells | Same reason, for the SQ and RQ. |
 | 10. RNR NAK, IPv6, smaller path MTU, retransmission for more QPs | Works with more networks and other RDMA cards. |

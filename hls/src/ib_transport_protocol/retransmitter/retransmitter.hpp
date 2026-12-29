@@ -60,7 +60,7 @@ struct retransRdInit
     ap_uint<64> laddr;
     ap_uint<1>  lst;
     ap_uint<1>  host;
-    bool        valid; // telconic: false: there is no such READ (any more)
+    bool        valid; // telconic: false: there is no such READ (any more), or it has no data
     retransRdInit() {}
     retransRdInit(ap_uint<64> laddr, ap_uint<1> lst, ap_uint<1> host, bool valid)
         :laddr(laddr), lst(lst), host(host), valid(valid) {}
@@ -110,9 +110,10 @@ struct retransAddrLen
     ap_uint<1>  lst;
     ap_uint<4>  offs;
     ap_uint<1>  host;
+	ap_uint<32> imm;
 	retransAddrLen() {}
-	retransAddrLen(ap_uint<64> laddr, ap_uint<64> raddr, ap_uint<32> len, ap_uint<1> lst, ap_uint<4> offs, ap_uint<1> host)
-		:localAddr(laddr), remoteAddr(raddr), length(len), lst(lst), offs(offs), host(host) {}
+	retransAddrLen(ap_uint<64> laddr, ap_uint<64> raddr, ap_uint<32> len, ap_uint<1> lst, ap_uint<4> offs, ap_uint<1> host, ap_uint<32> imm)
+		:localAddr(laddr), remoteAddr(raddr), length(len), lst(lst), offs(offs), host(host), imm(imm) {}
 };
 
 struct retransEntry
@@ -126,11 +127,10 @@ struct retransEntry
     ap_uint<1>  lst;
     ap_uint<4>  offs;
     ap_uint<1>  host;
+	ap_uint<32> imm;
 	retransEntry() {}
-	retransEntry(ap_uint<16> qpn, ap_uint<24> psn, ibOpCode op, ap_uint<64> laddr, ap_uint<64> raddr, ap_uint<32> len, ap_uint<1> lst, ap_uint<4> offs, ap_uint<1> host)
-		:qpn(qpn), psn(psn), opCode(op), localAddr(laddr), remoteAddr(raddr), length(len), lst(lst), offs(offs), host(host) {}
 	retransEntry(retransMeta meta, retransAddrLen addrlen)
-		:qpn(meta.qpn), psn(meta.psn), opCode(meta.opCode), localAddr(addrlen.localAddr), remoteAddr(addrlen.remoteAddr), length(addrlen.length), lst(addrlen.lst), offs(addrlen.offs), host(addrlen.host) {}
+		:qpn(meta.qpn), psn(meta.psn), opCode(meta.opCode), localAddr(addrlen.localAddr), remoteAddr(addrlen.remoteAddr), length(addrlen.length), lst(addrlen.lst), offs(addrlen.offs), host(addrlen.host), imm(addrlen.imm) {}
 };
 
 struct retransPointerEntry
@@ -180,11 +180,12 @@ struct retransMetaEntry
     ap_uint<1>  lst;
     ap_uint<4>  offs;
     ap_uint<1>  host;
+	ap_uint<32> imm;
 	bool valid;
 	bool isTail;
 	retransMetaEntry() {}
 	retransMetaEntry(retransEntry& e)
-		:psn(e.psn), next(0), opCode(e.opCode), localAddr(e.localAddr), remoteAddr(e.remoteAddr), length(e.length), lst(e.lst), offs(e.offs), host(e.host), valid(true), isTail(true) {}
+		:psn(e.psn), next(0), opCode(e.opCode), localAddr(e.localAddr), remoteAddr(e.remoteAddr), length(e.length), lst(e.lst), offs(e.offs), host(e.host), imm(e.imm), valid(true), isTail(true) {}
 	retransMetaEntry(ap_uint<16> next)
 		:next(next) {}
 };
@@ -563,7 +564,7 @@ void process_retransmissions(
 			// Address forwarding, one answer for each response packet
 			if (isResp && (match || !more))
 			{
-				retrans2rx_init.write(match ? retransRdInit(rspAddr, isEnd ? meta.lst : ap_uint<1>(0), meta.host, true) : retransRdInit(0, 0, 0, false));
+				retrans2rx_init.write(match ? retransRdInit(rspAddr, isEnd ? meta.lst : ap_uint<1>(0), meta.host, meta.length != 0) : retransRdInit(0, 0, 0, false));
 			}
 			if (match || (reached && !isRead && !replay && !more))
 			{
@@ -688,7 +689,7 @@ void process_retransmissions(
 				if (meta.psn == retrans.psn)
 				{
 					std::cout << std::hex << "[PROCESS RETRANSMISSION " << INSTID << "]: retransmitting psn " << meta.psn << std::endl;
-					retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs));
+					retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs, meta.imm));
 					if (!meta.isTail)
 					{
 						rt_state = RETRANS_2;
@@ -725,7 +726,7 @@ void process_retransmissions(
 				if (!behind && !skip)
 				{
 					std::cout << std::hex << "[PROCESS RETRANSMISSION " << INSTID << "]: retransmitting psn " << meta.psn << std::endl;
-					retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs));
+					retrans2event.write(retransEvent(meta.opCode, retrans.qpn, meta.localAddr, meta.remoteAddr, meta.length, meta.psn, meta.lst, meta.offs, meta.imm));
 				}
 			}
 		}

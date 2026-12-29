@@ -214,7 +214,8 @@ regs_inst (
 // SQ fork: engine + payload fetch job for WRITE/SEND
 // ---------------------------------------------------------------------------
 
-wire sq_needs_fetch = sq.opcode == SQ_OP_WRITE || sq.opcode == SQ_OP_SEND;
+wire sq_needs_fetch = sq.len != 0 && (sq.opcode == SQ_OP_WRITE || sq.opcode == SQ_OP_SEND
+        || sq.opcode == SQ_OP_WRITE_IMM || sq.opcode == SQ_OP_SEND_IMM);
 
 logic eng_sq_ready;
 wire  fetch_fifo_s_ready;

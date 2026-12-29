@@ -39,7 +39,15 @@ bool checkIfResponse(ibOpCode code)
 bool checkIfWrite(ibOpCode code)
 {
 	return (code == RC_RDMA_WRITE_FIRST || code == RC_RDMA_WRITE_MIDDLE ||
-			code == RC_RDMA_WRITE_LAST  || code == RC_RDMA_WRITE_ONLY);
+			code == RC_RDMA_WRITE_LAST  || code == RC_RDMA_WRITE_ONLY ||
+			code == RC_RDMA_WRITE_LAST_WITH_IMD || code == RC_RDMA_WRITE_ONLY_WIT_IMD);
+}
+
+// telconic: a 4-byte immediate value follows the BTH or RETH
+bool checkIfImmediate(ibOpCode code)
+{
+	return (code == RC_SEND_LAST_WITH_IMD || code == RC_SEND_ONLY_WITH_IMD ||
+			code == RC_RDMA_WRITE_LAST_WITH_IMD || code == RC_RDMA_WRITE_ONLY_WIT_IMD);
 }
 
 bool checkIfAethHeader(ibOpCode code)
@@ -51,14 +59,14 @@ bool checkIfAethHeader(ibOpCode code)
 bool checkIfRethHeader(ibOpCode code)
 {
 	return (code == RC_RDMA_WRITE_ONLY  || code == RC_RDMA_WRITE_FIRST ||
-			code == RC_RDMA_READ_REQUEST);
+			code == RC_RDMA_WRITE_ONLY_WIT_IMD || code == RC_RDMA_READ_REQUEST);
 }
 
 // Pad bytes to align the payload to 4 bytes; only the last/only packet of a message is unaligned
 ap_uint<2> padCount(ibOpCode code, ap_uint<32> len)
 {
 	bool lastOrOnly = (code == RC_SEND_LAST || code == RC_SEND_ONLY ||
-			code == RC_RDMA_WRITE_LAST || code == RC_RDMA_WRITE_ONLY ||
+			code == RC_RDMA_WRITE_LAST || code == RC_RDMA_WRITE_ONLY || checkIfImmediate(code) ||
 			code == RC_RDMA_READ_RESP_LAST || code == RC_RDMA_READ_RESP_ONLY);
 	return lastOrOnly ? (ap_uint<2>) (4 - len(1, 0)) : (ap_uint<2>) 0;
 }

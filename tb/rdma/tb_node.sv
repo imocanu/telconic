@@ -260,7 +260,8 @@ task automatic set_mr(input int n, input longint unsigned va, input longint unsi
 endtask
 
 task automatic post(input logic [4:0] op, input logic [15:0] qpn, input longint unsigned laddr,
-        input longint unsigned raddr, input int len, input bit signal = 1'b1);
+        input longint unsigned raddr, input int len, input bit signal = 1'b1,
+        input logic [31:0] imm = 0);
     sq_wqe_t q;
     logic [223:0] w;
     logic [31:0] st;
@@ -271,6 +272,7 @@ task automatic post(input logic [4:0] op, input logic [15:0] qpn, input longint 
     q.local_addr = laddr;
     q.remote_addr = raddr;
     q.len = len;
+    q.imm = imm;
     w = 224'(q);
     do rd(16'h0020, st); while (!st[2]);
     for (int i = 0; i < 7; i++) wr(16'h0200 + 16'(4*i), w[i*32 +: 32]);
@@ -304,6 +306,8 @@ task automatic poll_cq(output cqe_t e, output bit ok, input int timeout_us = 50)
             e = cqe_t'(d);
             rd(16'h0308, d);
             e.len = d;
+            rd(16'h030C, d);
+            e.imm = d;
             ok = 1'b1;
         end
     end

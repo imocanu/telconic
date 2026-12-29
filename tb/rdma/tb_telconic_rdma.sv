@@ -12,6 +12,7 @@
  * 9 memory regions, 10 to 15 incoming SEND (receive queue), 16 to 22 and 26
  * lost connections, lost and unusual answers, 23 to 25 and 27 READs mixed with other
  * requests. run.sh runs them all at the same time.
+ * 28 to 31 immediate data and requests without data.
  * +stall stops the link at random.
  */
 
@@ -39,7 +40,7 @@ int drop_at[2] = '{-1, -1};
 int bad_at[2] = '{-1, -1};
 // change the opcode of a packet of one beat, with a correct ICRC
 int op_at[2] = '{-1, -1};
-logic [7:0] op_new = 8'h05;
+logic [7:0] op_new = 8'h17;
 // the same for the syndrome of an ACK
 int syn_at[2] = '{-1, -1};
 // drop all packets to this QP
@@ -70,8 +71,9 @@ for (genvar i = 0; i < 2; i++) begin : link
 
     assign rx[1-i].tdata  = pkts[i] == op_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 28, op_new) :
             pkts[i] == syn_at[i] ? new_byte(tx[i].tdata, tx[i].tkeep, 40, 8'h62) : tx[i].tdata ^ 512'(bad);
-    assign rx[1-i].tkeep  = tx[i].tkeep;
-    assign rx[1-i].tstrb  = tx[i].tkeep;
+    // the Ethernet MAC makes the shortest frame longer: 60 - 14 bytes
+    assign rx[1-i].tkeep  = tx[i].tkeep | (first ? 64'h3FFFFFFFFFFF : 64'h0);
+    assign rx[1-i].tstrb  = rx[1-i].tkeep;
     assign rx[1-i].tid    = '0;
     assign rx[1-i].tdest  = '0;
     assign rx[1-i].tuser  = '0;
@@ -130,11 +132,15 @@ function automatic logic [511:0] new_byte(input logic [511:0] d, input logic [63
 endfunction
 
 // IPv4, UDP and BTH fields, and the ICRC (RoCEv2 annex A17)
+// immediate data on the link: of the last packet of node 0 that had some
+logic [31:0] wire_imm = 0;
+int zero_pkts = 0;
+
 function automatic void check_packet(input int i, ref byte unsigned p[$]);
     int n, len, ulen;
     logic [31:0] crc, got;
     n = p.size();
-    if (n < 48) begin
+    if (n < 44) begin
         fail($sformatf("node %0d sent %0d bytes", i, n));
         return;
     end
@@ -153,6 +159,9 @@ function automatic void check_packet(input int i, ref byte unsigned p[$]);
         b = (k < 0 || k == 1 || k == 8 || k == 10 || k == 11 || k == 26 || k == 27 || k == 32) ? 8'hFF : p[k];
         crc = (crc >> 8) ^ crc_table[8'(crc) ^ b];
     end
+    if (i == 0 && p[28] inside {8'h03, 8'h05, 8'h09}) wire_imm = {p[40], p[41], p[42], p[43]};
+    if (i == 0 && p[28] == 8'h0B) wire_imm = {p[56], p[57], p[58], p[59]};
+    if (n == 44) zero_pkts++;
     crc = ~crc;
     got = {p[n-1], p[n-2], p[n-3], p[n-4]};
     if (crc != got) fail($sformatf("node %0d: ICRC %h, expected %h", i, got, crc));
@@ -344,6 +353,145 @@ task automatic mixed(input string name, input int rlen, input int wlen, input in
     $display("%-4s %s, %0d times (%0t)", errors == e0 ? "ok" : "FAIL", name, n, $realtime);
 endtask
 
+// WRITE or SEND with immediate; the receive completion comes after the data
+task automatic imm(input string name, input bit is_send, input logic [15:0] qpn, input int len,
+        input int src_off = 0, input int dst_off = 0, input int timeout_us = 50);
+    static int seed = 10;
+    logic [31:0] v;
+    cqe_t e;
+    bit ok;
+    int e0;
+    e0 = errors;
+    seed++;
+    v = $urandom;
+    fill('h20000 + src_off, len, seed);
+    clear('h80000 + dst_off, len);
+    // the buffer of a WRITE stays empty
+    clear('hC0000, 128);
+    n1.post_recv(qpn, is_send ? 'h80000 + dst_off : 'hC0000, is_send ? len : 128);
+    n0.post(is_send ? SQ_OP_SEND_IMM : SQ_OP_WRITE_IMM, qpn, 'h20000 + src_off, is_send ? 0 : 'h80000 + dst_off, len, 1, v);
+    n1.poll_cq(e, ok, timeout_us);
+    if (!ok) fail("nothing received");
+    else if (!e.recv || e.error || e.qpn != qpn || e.len != len || e.imm != v
+            || e.opcode != (len > PMTU_BYTES ? (is_send ? 5'h03 : 5'h09) : (is_send ? 5'h05 : 5'h0B)))
+        fail($sformatf("receive completion %h: opcode %h, %0d bytes, immediate %h, expected %h", e, e.opcode, e.len, e.imm, v));
+    if (wire_imm != v) fail($sformatf("immediate %h on the link, expected %h", wire_imm, v));
+    check_data('h80000 + dst_off, len, seed, len);
+    check_data('hC0000, 0, 0, 128);
+    expect_sent(timeout_us);
+    expect_quiet();
+    $display("%-4s %s with immediate%s, %0d bytes (%0t)", errors == e0 ? "ok" : "FAIL", is_send ? "SEND" : "WRITE", name, len, $realtime);
+endtask
+
+// requests without data; the addresses must not be used
+task automatic no_data(input string name, input int timeout_us = 50);
+    int e0;
+    e0 = errors;
+    clear('h80000, 256);
+    n0.post(SQ_OP_WRITE, 1, 0, 0, 0);
+    expect_cq("WRITE", 1, 0, 0, timeout_us);
+    n0.post(SQ_OP_READ, 1, 0, 0, 0);
+    expect_cq("READ", 1, 0, 1, timeout_us);
+    n1.post_recv(1, 'h80000, 256);
+    n0.post(SQ_OP_SEND, 1, 0, 0, 0);
+    expect_recv(1, 0, 0, timeout_us);
+    expect_cq("SEND", 1, 0, 0, timeout_us);
+    expect_quiet();
+    check_data('h80000, 0, 0, 256);
+    $display("%-4s WRITE, READ and SEND without data%s (%0t)", errors == e0 ? "ok" : "FAIL", name, $realtime);
+endtask
+
+// everything at once on both QPs, posted without waiting
+task automatic medley(input string name, input int rounds, input int timeout_us = 100);
+    static int seed = 160;
+    logic [4:0] op;
+    int len, e0, qp;
+    int rd_len[14], wr_len[14];
+    bit gets;
+    e0 = errors;
+    seed++;
+    fill('h20000, 16*'h1800, seed);
+    for (int r = 0; r < rounds; r++) begin
+        // expected messages by QP; requests to complete: READs and others
+        cqe_t want[48];
+        cqe_t e, w;
+        bit ok;
+        int n_want[3], n_got[3], reads[3], others[3];
+        for (int q = 0; q < 3; q++) begin
+            n_want[q] = 0; n_got[q] = 0; reads[q] = 0; others[q] = 0;
+        end
+        clear('h80000, 16*'h1800);
+        for (int b = 0; b < 16*'h1800; b++) n0.mem['h60000 + b] = 8'hEE;
+        for (int j = 0; j < 14; j++) begin
+            op = 5'($urandom_range(4));
+            qp = 1 + $urandom_range(1);
+            case ($urandom_range(4))
+                0: len = 0;
+                1: len = $urandom_range(80);
+                2: len = 4096;
+                3: len = 4090 + $urandom_range(20);
+                default: len = $urandom_range('h1700);
+            endcase
+            rd_len[j] = op == SQ_OP_READ ? len : -1;
+            wr_len[j] = len;
+            gets = op inside {SQ_OP_SEND, SQ_OP_SEND_IMM, SQ_OP_WRITE_IMM};
+            w = '0;
+            w.len = len;
+            w.imm = op inside {SQ_OP_SEND_IMM, SQ_OP_WRITE_IMM} ? $urandom : 0;
+            w.opcode = op;
+            // where the data must arrive, for the check
+            if (gets) begin
+                n1.post_recv(16'(qp), op == SQ_OP_WRITE_IMM ? 'hC0000 : 'h80000 + j*'h1800, 'h1800);
+                want[qp*16 + n_want[qp]] = w;
+                n_want[qp]++;
+            end
+            if (op == SQ_OP_READ) begin
+                for (int b = 0; b < len; b++) n1.mem['h20000 + j*'h1800 + b] = n0.mem['h20000 + j*'h1800 + b];
+                n0.post(op, 16'(qp), 'h60000 + j*'h1800, 'h20000 + j*'h1800, len);
+                reads[qp]++;
+            end else begin
+                n0.post(op, 16'(qp), 'h20000 + j*'h1800, 'h80000 + j*'h1800, len, 1, w.imm);
+                others[qp]++;
+            end
+        end
+        // of one QP, messages arrive in order
+        repeat (n_want[1] + n_want[2]) begin
+            n1.poll_cq(e, ok, timeout_us);
+            if (!ok || !e.recv || e.error || (e.qpn != 1 && e.qpn != 2) || n_got[e.qpn[1:0]] == n_want[e.qpn[1:0]]) fail("receive completion");
+            else begin
+                w = want[e.qpn*16 + n_got[e.qpn[1:0]]];
+                n_got[e.qpn[1:0]]++;
+                if (e.len != w.len || e.imm != w.imm || (w.opcode == SQ_OP_WRITE_IMM) != (e.opcode inside {5'h09, 5'h0B}))
+                    fail($sformatf("opcode %h, %0d bytes, immediate %h; expected request %0d, %0d bytes, %h", e.opcode, e.len, e.imm,
+                        w.opcode, w.len, w.imm));
+            end
+        end
+        repeat (14) begin
+            n0.poll_cq(e, ok, timeout_us);
+            if (!ok || e.error || e.recv) fail("request did not complete");
+            else if (e.opcode == 5'h11) others[e.qpn[1:0]]--;
+            else reads[e.qpn[1:0]]--;
+        end
+        if (reads[1] != 0 || reads[2] != 0 || others[1] != 0 || others[2] != 0) fail("wrong completions");
+        expect_quiet();
+        // the ACK of a WRITE can come before the data is in the host memory
+        #4us;
+        for (int j = 0; j < 14; j++) begin
+            int bad;
+            bad = 0;
+            for (int b = 0; b < 'h1800; b++) begin
+                byte unsigned src;
+                src = pat(seed, j*'h1800 + b);
+                if (rd_len[j] >= 0) begin
+                    if (n0.mem['h60000 + j*'h1800 + b] != (b < rd_len[j] ? src : 8'hEE)) bad++;
+                end else if (n1.mem['h80000 + j*'h1800 + b] != (b < wr_len[j] ? src : 8'hEE)) bad++;
+            end
+            if (bad != 0) fail($sformatf("request %0d: %0d bytes differ", j, bad));
+        end
+    end
+    $display("%-4s %s, %0d times 14 requests (%0t)", errors == e0 ? "ok" : "FAIL", name, rounds, $realtime);
+endtask
+
 initial begin
     #20ms;
     $display("ERROR: bench timeout");
@@ -411,8 +559,8 @@ initial begin
     $display("%-4s 12 WRITEs on two QPs", errors == e0 ? "ok" : "FAIL");
 
     // refused requests must not disturb the next one
-    expect_error("WRITE without data is refused", SQ_OP_WRITE, 0);
-    expect_error("WRITE with immediate is refused", SQ_OP_IMMED, 64);
+    expect_error("unknown request is refused", 5'd5, 64);
+    expect_error("unknown request without data is refused", 5'd31, 0);
     xfer("WRITE after refused requests", 0, 1, 5000);
 
     end
@@ -617,7 +765,7 @@ initial begin
     end
 
     if (part == 15) begin
-    // SEND with immediate: the core would stop at this opcode
+    // SEND with invalidate: the core would stop at this opcode
     n1.counter(21, c);
     p0 = pkts[0]; op_at[0] = p0;
     send("SEND, unknown opcode at first", 1, 16, 0, 0, 3000);
@@ -925,6 +1073,131 @@ initial begin
     expect_err_state(32'h2, 1);
     $display("%-4s READ data never arrives", errors == e0 ? "ok" : "FAIL");
     recover(24'h080000);
+    end
+
+    if (part == 28) begin
+    no_data("");
+    xfer("WRITE afterwards", 0, 1, 5000);
+    // regions do not matter without data
+    n0.wr(16'h0048, 1);
+    n1.wr(16'h0048, 1);
+    no_data(", memory regions on");
+    n0.counter(16, c); n0.counter(17, c2); c += c2;
+    n1.counter(16, c2); c += c2; n1.counter(17, c2); c += c2;
+    if (c != 0) fail($sformatf("%0d memory region violations", c));
+    n0.wr(16'h0048, 0);
+    n1.wr(16'h0048, 0);
+    // many in a row, more than the window
+    e0 = errors;
+    for (int j = 0; j < 40; j++) n0.post(j%2 ? SQ_OP_READ : SQ_OP_WRITE, 1, 0, 0, 0);
+    for (int j = 0; j < 40; j++) expect_cq("request", 1, 0, j%2);
+    expect_quiet();
+    $display("%-4s 40 requests without data", errors == e0 ? "ok" : "FAIL");
+    n0.counter(7, c);
+    if (c != 0) fail($sformatf("%0d packets sent again", c));
+    if (zero_pkts == 0) fail("no packet of 44 bytes was sent");
+    xfer("READ afterwards", 1, 1, 20000);
+    end
+
+    if (part == 29) begin
+    for (int s = 0; s < 2; s++) begin
+        imm("", s, 1, 64);
+        imm("", s, 1, 0);
+        imm("", s, 1, 1);
+        // the end of the packet moves through the last beat
+        for (int j = 0; j < 9; j++) imm("", s, 1, 4 + j*8);
+        imm("", s, 1, 1000);
+        imm("", s, 1, 4095);
+        imm("", s, 1, 4096);
+        imm("", s, 1, 4097);
+        imm("", s, 1, 8192);
+        imm(", unaligned", s, 1, 9000, 13, 7);
+        imm(", more packets than the window", s, 1, 100000);
+        imm(", second QP, PSN wraps", s, 2, 20000);
+    end
+    send("SEND afterwards", 1, 5000);
+    xfer("WRITE afterwards", 0, 1, 5000);
+    xfer("READ afterwards", 1, 1, 5000);
+    n0.counter(7, c);
+    if (c != 0) fail($sformatf("%0d packets sent again", c));
+    end
+
+    if (part == 30) begin
+    // lost packets: the immediate data must come once, and with the right message
+    // parts 3 to 8 lose packets with the default timeout; 40 us is enough here
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
+    for (int s = 0; s < 2; s++) begin
+        p0 = pkts[0]; drop_at[0] = p0;
+        imm(", only packet lost", s, 1, 3000, 0, 0, 3000);
+        p0 = pkts[0]; drop_at[0] = p0 + 2;
+        imm(", last packet lost", s, 1, 9000, 0, 0, 3000);
+        p0 = pkts[1]; drop_at[1] = p0;
+        imm(", ACK lost", s, 1, 100, 0, 0, 3000);
+        p0 = pkts[0]; drop_at[0] = p0;
+        imm(", packet without data lost", s, 1, 0, 0, 0, 3000);
+    end
+    p0 = pkts[0]; drop_at[0] = p0;
+    no_data(", WRITE lost", 3000);
+    p0 = pkts[1]; drop_at[1] = p0 + 1;
+    no_data(", READ response lost", 3000);
+    p0 = pkts[0]; drop_at[0] = p0 + 2;
+    no_data(", SEND lost", 3000);
+    // packets with a length that does not fit the opcode would stop the core:
+    // SEND_FIRST, SEND_LAST, WRITE_MIDDLE, WRITE_ONLY, WRITE_ONLY with immediate and
+    // READ request, all with the BTH only
+    for (int j = 0; j < 6; j++) begin
+        e0 = errors;
+        case (j)
+            0: op_new = 8'h00;
+            1: op_new = 8'h02;
+            2: op_new = 8'h07;
+            3: op_new = 8'h0A;
+            4: op_new = 8'h0B;
+            default: op_new = 8'h0C;
+        endcase
+        n1.counter(21, c);
+        p0 = pkts[0]; op_at[0] = p0;
+        n1.post_recv(1, 'h80000, 256);
+        n0.post(SQ_OP_SEND, 1, 0, 0, 0);
+        expect_recv(1, 0, 0, 3000);
+        expect_sent(3000);
+        n1.counter(21, c2);
+        if (c2 != c + 1) fail($sformatf("%0d unsupported packets counted, expected 1", c2 - c));
+        $display("%-4s opcode %h with a wrong length", errors == e0 ? "ok" : "FAIL", op_new);
+    end
+    // WRITE with immediate waits for a buffer like a SEND
+    e0 = errors;
+    n1.counter(20, c);
+    fill('h20000, 9000, 33);
+    clear('h80000, 9000);
+    n0.post(SQ_OP_WRITE_IMM, 1, 'h20000, 'h80000, 9000, 1, 32'hCAFE0001);
+    #10us;
+    n1.counter(20, c2);
+    if (c2 == c) fail("no WRITE without a buffer counted");
+    n1.poll_cq(e, ok, 1);
+    if (ok) fail("completion without a buffer");
+    n1.post_recv(1, 0, 0);
+    n1.poll_cq(e, ok, 3000);
+    if (!ok || e.error || e.len != 9000 || e.imm != 32'hCAFE0001) fail($sformatf("receive completion %h", e));
+    check_data('h80000, 9000, 33, 9000);
+    expect_sent(3000);
+    expect_quiet();
+    $display("%-4s WRITE with immediate before its buffer was posted", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 31) begin
+    medley("all kinds of requests on two QPs", 12);
+    if (!stall) begin
+        n0.counter(7, c);
+        if (c != 0) fail($sformatf("%0d packets sent again", c));
+    end
+    // parts 3 to 8 lose packets with the default timeout; 40 us is enough here
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
+    for (int j = 0; j < 6; j++) begin
+        p0 = pkts[0]; drop_at[0] = p0 + $urandom_range(12);
+        p0 = pkts[1]; drop_at[1] = p0 + $urandom_range(12);
+        medley("all kinds of requests, two packets lost", 1, 3000);
+    end
     end
 
     if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");

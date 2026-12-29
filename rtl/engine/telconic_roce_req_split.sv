@@ -8,9 +8,11 @@
  *   SEND   RC_SEND_ONLY, or FIRST / MIDDLE.. / LAST
  *   READ   RC_RDMA_READ_REQUEST, at most READ_BYTES each (the responder
  *          splits the response into packets)
+ * The last packet of a WRITE or SEND with immediate has an opcode of its own; the
+ * core adds the immediate value to it. A request without data is one packet.
  * Only the last packet keeps the signal flag, so a request completes once.
  *
- * Requests the stack cannot execute (no data, or an unknown opcode) never
+ * Requests the stack cannot execute (an unknown opcode) never
  * reach it: a signaled one leaves on m_err instead.
  */
 
@@ -44,11 +46,15 @@ import telconic_pkg::*;
 localparam logic [4:0] RC_SEND_FIRST   = 5'h00;
 localparam logic [4:0] RC_SEND_MIDDLE  = 5'h01;
 localparam logic [4:0] RC_SEND_LAST    = 5'h02;
+localparam logic [4:0] RC_SEND_LAST_IMM  = 5'h03;
 localparam logic [4:0] RC_SEND_ONLY    = 5'h04;
+localparam logic [4:0] RC_SEND_ONLY_IMM  = 5'h05;
 localparam logic [4:0] RC_WRITE_FIRST  = 5'h06;
 localparam logic [4:0] RC_WRITE_MIDDLE = 5'h07;
 localparam logic [4:0] RC_WRITE_LAST   = 5'h08;
+localparam logic [4:0] RC_WRITE_LAST_IMM = 5'h09;
 localparam logic [4:0] RC_WRITE_ONLY   = 5'h0A;
+localparam logic [4:0] RC_WRITE_ONLY_IMM = 5'h0B;
 localparam logic [4:0] RC_READ_REQUEST = 5'h0C;
 
 sq_wqe_t req_reg = '0;          // addresses and length of what is left
@@ -56,11 +62,13 @@ logic    busy_reg = 1'b0;
 logic    first_reg = 1'b0;
 logic    err_reg = 1'b0;
 
-wire s_ok = s_sq.len != 0 && (s_sq.opcode == SQ_OP_READ
-        || s_sq.opcode == SQ_OP_WRITE || s_sq.opcode == SQ_OP_SEND);
+wire s_ok = s_sq.opcode == SQ_OP_READ
+        || s_sq.opcode == SQ_OP_WRITE || s_sq.opcode == SQ_OP_SEND
+        || s_sq.opcode == SQ_OP_WRITE_IMM || s_sq.opcode == SQ_OP_SEND_IMM;
 
 wire        is_read = req_reg.opcode == SQ_OP_READ;
-wire        is_send = req_reg.opcode == SQ_OP_SEND;
+wire        is_send = req_reg.opcode == SQ_OP_SEND || req_reg.opcode == SQ_OP_SEND_IMM;
+wire        is_imm = req_reg.opcode == SQ_OP_WRITE_IMM || req_reg.opcode == SQ_OP_SEND_IMM;
 wire [31:0] max_len = is_read ? 32'(READ_BYTES) : 32'(PMTU_BYTES);
 wire        last = req_reg.len <= max_len;
 
@@ -72,10 +80,12 @@ always_comb begin
         m_sq.opcode = RC_READ_REQUEST;
     end else begin
         case ({first_reg, last})
-            2'b11:   m_sq.opcode = is_send ? RC_SEND_ONLY   : RC_WRITE_ONLY;
+            2'b11:   m_sq.opcode = is_imm ? (is_send ? RC_SEND_ONLY_IMM : RC_WRITE_ONLY_IMM)
+                    : (is_send ? RC_SEND_ONLY : RC_WRITE_ONLY);
             2'b10:   m_sq.opcode = is_send ? RC_SEND_FIRST  : RC_WRITE_FIRST;
             2'b00:   m_sq.opcode = is_send ? RC_SEND_MIDDLE : RC_WRITE_MIDDLE;
-            default: m_sq.opcode = is_send ? RC_SEND_LAST   : RC_WRITE_LAST;
+            default: m_sq.opcode = is_imm ? (is_send ? RC_SEND_LAST_IMM : RC_WRITE_LAST_IMM)
+                    : (is_send ? RC_SEND_LAST : RC_WRITE_LAST);
         endcase
     end
 end

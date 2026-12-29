@@ -27,11 +27,12 @@ package telconic_pkg;
     // Ethernet header length (no VLAN)
     localparam int ETH_HDR_BYTES = 14;
 
-    // SQ opcodes (same values as RoCE stack RDMA_READ/WRITE/SEND/IMMED)
+    // SQ opcodes
     localparam logic [4:0] SQ_OP_READ  = 5'd0;
     localparam logic [4:0] SQ_OP_WRITE = 5'd1;
     localparam logic [4:0] SQ_OP_SEND  = 5'd2;
-    localparam logic [4:0] SQ_OP_IMMED = 5'd3;
+    localparam logic [4:0] SQ_OP_WRITE_IMM = 5'd3;      // with immediate data
+    localparam logic [4:0] SQ_OP_SEND_IMM  = 5'd4;
 
     // QP context, bit-identical to telconic_roce_pkg::rdma_qp_ctx_t (184 bits)
     typedef struct packed {
@@ -59,14 +60,15 @@ package telconic_pkg;
         logic [63:0] local_addr;   // local buffer, DMA address (MVP: pinned, vaddr == DMA addr)
         logic [63:0] remote_addr;  // remote virtual address
         logic [31:0] len;          // bytes
-        logic [31:0] imm;          // immediate data
+        logic [31:0] imm;          // immediate data, for SQ_OP_*_IMM
     } sq_wqe_t;
 
     // Receive queues: 2**RQ_QP_W QPs with 2**RQ_DEPTH_W buffers each
     localparam int RQ_QP_W = 4;
     localparam int RQ_DEPTH_W = 4;
 
-    // Receive buffer for one incoming SEND (posted by software through registers)
+    // Receive buffer for one incoming SEND or WRITE with immediate (posted by
+    // software through registers)
     typedef struct packed {
         logic [15:0] qpn;          // local QP number
         logic [63:0] addr;         // DMA address
@@ -89,13 +91,14 @@ package telconic_pkg;
     } mem_req_t;
 
     // Completion queue entry, read by software from the CQ FIFO: bits [31:0] with
-    // CQ_POP, the length with CQ_LEN
+    // CQ_POP, the length with CQ_LEN, the immediate data with CQ_IMM
     typedef struct packed {
+        logic [31:0] imm;          // recv: immediate data, if the opcode has some
         logic [31:0] len;          // recv: bytes received
         logic [4:0]  opcode;       // RoCE opcode reported by the engine
         logic [15:0] qpn;
         logic        error;        // request or message failed, see status
-        logic        recv;         // incoming SEND, not a request of the SQ
+        logic        recv;         // incoming SEND or WRITE with immediate, not a request of the SQ
         logic [7:0]  status;       // with error: CQE_ST_*
         logic        last;
     } cqe_t;

@@ -106,6 +106,7 @@ typedef enum {
 
 bool checkIfResponse(ibOpCode code);
 bool checkIfWrite(ibOpCode code);
+bool checkIfImmediate(ibOpCode code);
 bool checkIfAethHeader(ibOpCode code);
 bool checkIfRethHeader(ibOpCode code);
 ap_uint<2> padCount(ibOpCode code, ap_uint<32> len);
@@ -235,6 +236,7 @@ struct memCmd
 struct txPacketInfo
 {
 	bool isAETH;
+	bool isImm; // telconic: RETH and immediate value
 	bool hasHeader;
 	bool hasPayload;
 };
@@ -291,6 +293,7 @@ struct event
 	ap_uint<64> addr;
 	ap_uint<32> length;
 	ap_uint<24>	psn;
+	ap_uint<32> imm;
 	bool		validPsn;
 	bool		isNak;
 	event()
@@ -348,12 +351,13 @@ struct retransEvent
 	ap_uint<24>	psn;
     ap_uint<1>  lst;
     ap_uint<4>  offs;
+	ap_uint<32> imm;
 	bool		validPsn;  //TODO remove?
 	bool		isNak; //TODO remove?
 	retransEvent()
 		:op_code(RC_ACK), validPsn(false), isNak(false) {}
-	retransEvent(ibOpCode op, ap_uint<24> qp, ap_uint<64> laddr, ap_uint<64> raddr, ap_uint<32> len, ap_uint<24> psn, ap_uint<1> lst, ap_uint<4> offs)
-		:op_code(op), qpn(qp), localAddr(laddr), remoteAddr(raddr),length(len), psn(psn), lst(lst), offs(offs), validPsn(true), isNak(false) {}
+	retransEvent(ibOpCode op, ap_uint<24> qp, ap_uint<64> laddr, ap_uint<64> raddr, ap_uint<32> len, ap_uint<24> psn, ap_uint<1> lst, ap_uint<4> offs, ap_uint<32> imm)
+		:op_code(op), qpn(qp), localAddr(laddr), remoteAddr(raddr),length(len), psn(psn), lst(lst), offs(offs), imm(imm), validPsn(true), isNak(false) {}
 };
 
 struct memMeta

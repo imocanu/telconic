@@ -13,7 +13,8 @@
  *     32 bits of remote_ip_address are byte-swapped here.
  *   - All memory is host memory (strm = STRM_HOST, host = 1).
  *   - Work requests are split into packets by telconic_roce_req_split.
- *   - The stack has no receive queue; telconic_roce_rq adds it.
+ *   - The stack has no receive queue; telconic_roce_rq adds it. It also handles
+ *     received immediate data, with telconic_roce_rx_adjust.
  *   - telconic_roce_flow (in the stack) keeps the error state of the QPs.
  *   - The HLS core is built for IPv4.
  */
@@ -139,6 +140,7 @@ telconic_roce_metaintf #(.STYPE(logic[MEM_STS_BITS-1:0])) mem_wr_sts_if (.aclk(c
 
 // network RX (telconic -> ICRC check -> receive queue check -> RoCE stack)
 telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_crc(), axis_rx_ok();
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(2)) axis_rx_rq();
 
 telconic_roce_icrc_check
 icrc_check_inst (
@@ -165,7 +167,7 @@ rq_inst (
     .s_rq_valid(s_rq_valid),
     .s_rq_ready(s_rq_ready),
     .s_axis_rx(axis_rx_crc),
-    .m_axis_rx(axis_rx_ok),
+    .m_axis_rx(axis_rx_rq),
     .s_wr_req(stack_wr_req),
     .s_wr_req_opcode(5'(wr_req_if.data.opcode)),
     .s_wr_req_valid(wr_req_if.valid),
@@ -180,6 +182,14 @@ rq_inst (
     .stat_no_buf(stat_rq_no_buf),
     .stat_unsupported(stat_rx_unsupported),
     .stat_len_err(stat_rq_len_err)
+);
+
+telconic_roce_rx_adjust
+rx_adjust_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis(axis_rx_rq),
+    .m_axis(axis_rx_ok)
 );
 
 assign axis_rx.tdata  = axis_rx_ok.tdata;
@@ -211,7 +221,8 @@ sq_gate_inst (
     .rst(rst),
     .s_pkt_refused(sq_refused),
     .s_pkt_len(32'(sq_if.data.req_1.len)),
-    .s_pkt_valid(sq_if.valid && sq_if.ready && !is_opcode_rd_req(sq_if.data.req_1.opcode)),
+    .s_pkt_valid(sq_if.valid && sq_if.ready && !is_opcode_rd_req(sq_if.data.req_1.opcode)
+            && sq_if.data.req_1.len != 0),
     .s_pkt_ready(gate_ready),
     .s_axis(s_axis_sq_data),
     .m_axis(axis_sq_ok)
@@ -311,7 +322,8 @@ req_split_inst (
 );
 
 // packet -> dreq_t (see the packing in telconic_roce_stack.sv): req_1.vaddr is
-// the remote address, req_2.vaddr the local one
+// the remote address, req_2.vaddr the local one, and {req_2.offs, req_2.len} the
+// immediate data
 always_comb begin
     sq_if.data = '0;
 
@@ -328,6 +340,8 @@ always_comb begin
     sq_if.data.req_2.opcode = OPCODE_BITS'(pkt.opcode);
     sq_if.data.req_2.strm   = STRM_BITS'(STRM_HOST);
     sq_if.data.req_2.vaddr  = VADDR_BITS'(pkt.local_addr);
+    sq_if.data.req_2.len    = LEN_BITS'(pkt.imm);
+    sq_if.data.req_2.offs   = OFFS_BITS'(pkt.imm[31:28]);
 end
 
 // gate_ready only falls when a packet is taken, so valid is never taken back
@@ -374,9 +388,10 @@ assign stack_wr_req.addr  = 64'(wr_req_if.data.vaddr);
 assign stack_wr_req.len   = 32'(wr_req_if.data.len);
 assign stack_wr_req.qpn   = 16'({wr_req_if.data.vfid, wr_req_if.data.pid});
 assign stack_wr_req.last  = wr_req_if.data.last;
-// READ data that no request waits for any more (see rx_exh_fsm in the core)
-assign stack_wr_req.no_buf = is_opcode_rd_resp(wr_req_if.data.opcode) && !wr_req_if.data.host;
-assign stack_wr_req.dma = 1'b0;
+// READ data that no request waits for any more, or a WRITE or READ without data (see
+// rx_exh_fsm in the core). The address means nothing then.
+assign stack_wr_req.no_buf = !wr_req_if.data.host;
+assign stack_wr_req.dma = !wr_req_if.data.host;
 assign stack_wr_req.fence = '0;
 assign stack_wr_req.rd_done = wr_req_if.data.last && is_opcode_rd_resp(wr_req_if.data.opcode);
 
