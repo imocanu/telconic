@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // telconic: derived from Coyote/hw/hdl/network/rdma/rdma_flow.sv (renamed). Original notices kept below.
 // Changed: the pointers are registered behind the table (one cycle more per
-// request and ACK) to shorten the paths.
+// request and ACK) to shorten the paths. A reset clears the table.
 /**
  * This file is part of the Coyote <https://github.com/fpgasystems/Coyote>
  *
@@ -68,9 +68,11 @@ localparam integer QP_BITS = 8;
 localparam logic [2:0] ST_FLUSH = 3'(telconic_pkg::CQE_ST_FLUSH);
 
 // -- FSM
+// ST_INIT: clear the pointer table after a reset, one entry per cycle. Otherwise
+// requests that were in flight would take a part of the window for good.
 // ST_OTH_*: look up the other direction (READ or WRITE/SEND) of a failed QP
 typedef enum logic[3:0]  {ST_IDLE, ST_ACK_LUP_WAIT, ST_REQ_LUP_WAIT, ST_ACK_LUP_REG, ST_REQ_LUP_REG, ST_ACK_LUP, ST_REQ_LUP,
-        ST_OTH_LUP_WAIT, ST_OTH_LUP_REG, ST_OTH_LUP} state_t;
+        ST_OTH_LUP_WAIT, ST_OTH_LUP_REG, ST_OTH_LUP, ST_INIT} state_t;
 state_t state_C, state_N;
 logic [1+QP_BITS-1:0] addr_C, addr_N;
 
@@ -167,8 +169,8 @@ end
 // REG
 always_ff @(posedge aclk) begin: PROC_REG
     if (aresetn == 1'b0) begin
-        state_C <= ST_IDLE;
-        addr_C <= 'X;
+        state_C <= ST_INIT;
+        addr_C <= '0;
     end
     else begin
         state_C <= state_N;
@@ -185,6 +187,9 @@ always_comb begin: NSL
 	state_N = state_C;
 
 	case(state_C)
+		ST_INIT:
+			state_N = &addr_C ? ST_IDLE : ST_INIT;
+
 		ST_IDLE: 
 			state_N = ack_go ? (s_ack.data.ctl ? ST_IDLE : ST_ACK_LUP_WAIT) : (req_go ? ST_REQ_LUP_WAIT : ST_IDLE);
 
@@ -255,6 +260,11 @@ always_comb begin: DP
     issued_next = 0;
 
     case(state_C)
+        ST_INIT: begin
+            ssn_wr = ~0;
+            addr_N = addr_C + 1;
+        end
+
         ST_IDLE: begin
             if(ack_go) begin
                 s_ack.ready = 1'b1;
