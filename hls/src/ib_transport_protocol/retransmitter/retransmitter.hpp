@@ -294,6 +294,10 @@ void retrans_meta_table(stream<retransMetaReq>&		meta_upd_req,
 	#pragma HLS RESOURCE variable=meta_table core=RAM_T2P_BRAM
 #endif
 	#pragma HLS DEPENDENCE variable=meta_table inter false
+	// telconic: a table that reads as 0 after a reset needs one register for each entry and
+	// field, about 25,000 LUTs. The reset is not needed: an entry is always written before
+	// something points to it, and the pointers (retrans_pointer_table) are reset.
+	#pragma HLS reset variable=meta_table off
 
 	retransMetaReq req;
 

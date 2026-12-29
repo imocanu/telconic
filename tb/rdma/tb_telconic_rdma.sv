@@ -12,7 +12,7 @@
  * 9 memory regions, 10 to 15 incoming SEND (receive queue), 16 to 22 and 26
  * lost connections, lost and unusual answers, 23 to 25 and 27 READs mixed with other
  * requests. run.sh runs them all at the same time.
- * 28 to 31 immediate data and requests without data.
+ * 28 to 31 immediate data and requests without data, 32 reset with requests in flight.
  * +stall stops the link at random.
  */
 
@@ -1197,6 +1197,39 @@ initial begin
         p0 = pkts[0]; drop_at[0] = p0 + $urandom_range(12);
         p0 = pkts[1]; drop_at[1] = p0 + $urandom_range(12);
         medley("all kinds of requests, two packets lost", 1, 3000);
+    end
+    end
+
+    if (part == 32) begin
+    // reset with many requests waiting for an answer. Nothing of them may come back.
+    // The host memory model of the bench has no reset, so it must be idle.
+    for (int j = 0; j < 3; j++) begin
+        mixed("before the reset", 3000, 9000, 6);
+        dead_qp[0] = 1;
+        for (int k = 0; k < 10; k++) n0.post(k%2 ? SQ_OP_READ : SQ_OP_WRITE, 1, k%2 ? 'h60000 : 'h20000, k%2 ? 'h20000 : 'h80000, 6000);
+        #(15us + j*700ns);
+        rst <= 1'b1;
+        repeat (50) @(posedge clk);
+        rst <= 1'b0;
+        dead_qp[0] = 0;
+        // the free list of the core is filled again: one entry per cycle
+        repeat (300) @(posedge clk);
+        n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
+        n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+        n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
+        n0.setup_qp(1, IP1, 24'h100000 + j, 24'h200000);
+        n1.setup_qp(1, IP0, 24'h200000, 24'h100000 + j);
+        n0.setup_qp(2, IP1, 24'h300000, 24'h400000);
+        n1.setup_qp(2, IP0, 24'h400000, 24'h300000);
+        repeat (300) @(posedge clk);
+        p0 = pkts[0]; drop_at[0] = p0;
+        xfer("WRITE after a reset, first packet lost", 0, 1, 9000, 0, 0, 300);
+        p0 = pkts[1]; drop_at[1] = p0 + 1;
+        mixed("after a reset, READ data lost", 9000, 3000, 4);
+        send("SEND after a reset", 1, 9000, 0, 0, 300);
+        xfer("WRITE on the other QP", 0, 2, 9000);
+        expect_quiet();
+        expect_err_state(0, 0);
     end
     end
 
