@@ -41,6 +41,13 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // RX path
 // ------------------------------------------------------------------------------------------------
 
+// telconic: PSNs of a READ; one without data takes one as well
+static ap_uint<22> readPkgs(ap_uint<32> len)
+{
+#pragma HLS INLINE
+	return (len == 0) ? ap_uint<22>(1) : ap_uint<22>((len+(PMTU-1))/PMTU);
+}
+
 /** 
  * RX process IBH
  */
@@ -193,7 +200,7 @@ void rx_process_exh(
 				{
 					if (opCode == RC_RDMA_READ_REQUEST)
 					{
-						exhMetaFifo.write(exhMeta(false, (rdmaHeader.getLength()+(PMTU-1))/PMTU));
+						exhMetaFifo.write(exhMeta(false, readPkgs(rdmaHeader.getLength())));
 					}
 					else
 					{
@@ -391,7 +398,8 @@ void rx_ibh_fsm(
 				// Write requests acknowledge, see page 313
 				// telconic: the same for SENDs, or a lost ACK would never be repeated
 				else if (checkIfWrite(meta.op_code) || meta.op_code == RC_SEND_FIRST || meta.op_code == RC_SEND_MIDDLE ||
-						meta.op_code == RC_SEND_LAST || meta.op_code == RC_SEND_ONLY)
+						meta.op_code == RC_SEND_LAST || meta.op_code == RC_SEND_ONLY ||
+						meta.op_code == RC_SEND_LAST_WITH_IMD || meta.op_code == RC_SEND_ONLY_WITH_IMD)
 				{
                     #ifdef DBG_IBV
                         m_axis_dbg.write(psnPkg(meta.op_code, meta.psn, qpState.epsn, 3));
@@ -486,6 +494,9 @@ void rx_ibh_fsm(
  * RDMA READ RESPONSE MIDDLE: PayLd
  * RDMA READ RESPONSE LAST: AETH, PayLd
  * ACK: AETH
+ *
+ * telconic: telconic_roce_rq removes the immediate value in front of the core, and
+ * gives every packet without data 4 bytes, which are discarded behind it.
  */
 template <int WIDTH, int INSTID = 0>
 void rx_exh_fsm(
@@ -590,6 +601,8 @@ void rx_exh_fsm(
 		{
 		case RC_SEND_ONLY: 
         case RC_SEND_LAST:
+		case RC_SEND_ONLY_WITH_IMD:
+		case RC_SEND_LAST_WITH_IMD:
 		{
             std::cout << "[RX EXH FSM " << INSTID << "]: send opcode: " << std::hex << meta.op_code << std::endl;
 			// [BTH][PayLd]
@@ -627,43 +640,36 @@ void rx_exh_fsm(
 			break;
         }
 		case RC_RDMA_WRITE_ONLY:
+		case RC_RDMA_WRITE_ONLY_WIT_IMD:
 		case RC_RDMA_WRITE_FIRST:
 		{
 			// [BTH][RETH][PayLd]
 			RdmaExHeader<WIDTH> rdmaHeader = exHeader.getRdmaHeader();
 
-			if (rdmaHeader.getLength() != 0)
-			{
-				//Compute payload length
-				payLoadLength = udpLength - (8 + 12 + 16 + 4); //UDP, BTH, RETH, CRC
-				//compute remaining length
-				ap_uint<32> headerLen = rdmaHeader.getLength();
-				ap_uint<32> remainingLength =  headerLen - payLoadLength;
+			//Compute payload length
+			payLoadLength = udpLength - (8 + 12 + 16 + 4); //UDP, BTH, RETH, CRC
+			//compute remaining length
+			ap_uint<32> headerLen = rdmaHeader.getLength();
+			ap_uint<32> remainingLength =  headerLen - payLoadLength;
 
-				// Send external request
-				if(meta.op_code == RC_RDMA_WRITE_ONLY)
-				{
-					memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_F, rdmaHeader.getVirtualAddress(), payLoadLength, PKG_NR, PKG_HOST, 0));
-				}
-				if(meta.op_code == RC_RDMA_WRITE_FIRST) 
-				{
-					memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_NF, rdmaHeader.getVirtualAddress(), payLoadLength, PKG_NR, PKG_HOST, 0));
-				}
+			// Send external request. telconic: without data the host flag is 0
+			memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, (meta.op_code == RC_RDMA_WRITE_FIRST) ? PKG_NF : PKG_F,
+				rdmaHeader.getVirtualAddress(), payLoadLength, PKG_NR, (headerLen != 0) ? PKG_HOST : PKG_INT, 0));
 
-				// Update state
-				//TODO msn, only for ONLY??
-				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1, rdmaHeader.getVirtualAddress()+payLoadLength, remainingLength, 1));
-				wrCnt++;
+			// Update state
+			//TODO msn, only for ONLY??
+			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1, rdmaHeader.getVirtualAddress()+payLoadLength, remainingLength, 1));
+			wrCnt++;
 			// Trigger ACK
-				readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
-				rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
-				rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_RETH, meta.dest_qp));
-				pe_fsmState = META;
-			}
+			readRequestFifo.write(readRequest(ackEvent(meta.dest_qp, meta.psn, false)));
+			rx_pkgSplitTypeFifo.write(pkgSplit(meta.op_code));
+			rx_pkgShiftTypeFifo.write(pkgShift(SHIFT_RETH, meta.dest_qp));
+			pe_fsmState = META;
 			break;
 		}
 		case RC_RDMA_WRITE_MIDDLE:
 		case RC_RDMA_WRITE_LAST:
+		case RC_RDMA_WRITE_LAST_WITH_IMD:
 		{
 			// [BTH][PayLd]
 			//Fwd data words
@@ -671,7 +677,7 @@ void rx_exh_fsm(
 			//compute remaining length
 			ap_uint<32> remainingLength = dmaMeta.dma_length - payLoadLength;
 
-			if(meta.op_code == RC_RDMA_WRITE_LAST) 
+			if(meta.op_code != RC_RDMA_WRITE_MIDDLE)
 			{
 				memoryWriteCmd.write(memCmd(meta.op_code, meta.dest_qp, PKG_F, dmaMeta.vaddr, payLoadLength, PKG_NR, PKG_HOST, 0));
 			}
@@ -694,11 +700,9 @@ void rx_exh_fsm(
 		{
 			// [BTH][RETH]
 			RdmaExHeader<WIDTH> rdmaHeader = exHeader.getRdmaHeader();
-			if (rdmaHeader.getLength() != 0)
-			{
-				readRequestFifo.write(readRequest(meta.dest_qp, rdmaHeader.getVirtualAddress(), rdmaHeader.getLength(), meta.psn, wrCnt));
-				rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
-			}
+			// telconic: also without data, which still gets a response
+			readRequestFifo.write(readRequest(meta.dest_qp, rdmaHeader.getVirtualAddress(), rdmaHeader.getLength(), meta.psn, wrCnt));
+			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
 			pe_fsmState = META;
 			break;
 		}
@@ -966,8 +970,11 @@ void handle_read_requests(
 			}
 
 			cmd = memCmdInternal(readOpcode, request.qpn, readAddr, readLength, request.host, PKG_NR, 0);
-		cmd.wrCnt = request.wrCnt;
-		memoryReadCmd.write(cmd);
+			cmd.wrCnt = request.wrCnt;
+			if (readLength != 0)
+			{
+				memoryReadCmd.write(cmd);
+			}
 			readEventFifo.write(event(readOpcode, request.qpn, readLength, request.psn));
             std::cout << "[READ_HANDLER " << INSTID << "]: read handler init packet, psn " << request.psn << std::endl;
 		}
@@ -1120,13 +1127,15 @@ void local_req_handler(
 	if (!retransEventFifo.empty())
 	{
 		retransEventFifo.read(rev);
-		tx_localTxMeta.write(event(rev.op_code, rev.qpn, rev.remoteAddr, rev.length, rev.psn));
+		ev = event(rev.op_code, rev.qpn, rev.remoteAddr, rev.length, rev.psn);
+		ev.imm = rev.imm;
+		tx_localTxMeta.write(ev);
 
         retransCount++;
         regRetransCount = retransCount;        
 
 		std::cout << std::dec << "[LOCAL REQ HANDLER " << INSTID << "]: retransmission: length: " << rev.length << ", local addr: " << std::hex << rev.localAddr << ", remote addres: " << rev.remoteAddr << ", psn: " << rev.psn << ", op code: " << rev.op_code << ", qpn: " << rev.qpn << std::endl;
-		if (rev.op_code != RC_RDMA_READ_REQUEST)
+		if (rev.op_code != RC_RDMA_READ_REQUEST && rev.length != 0)
 		{
 			std::cout << "[LOCAL REQ HANDLER " << INSTID << "]: retranmission writing into memCmd with lengh " << rev.length << std::endl;
 			tx_local_memCmdFifo.write(memCmdInternal(rev.op_code, rev.qpn, rev.localAddr, rev.length, PKG_INT, PKG_R, rev.offs));
@@ -1144,20 +1153,16 @@ void local_req_handler(
 		std::cout << std::dec << "[LOCAL REQ HANDLER " << INSTID << "]: opcode: " << meta.op_code << 
 			", transmission: length: " << std::dec << meta.len << ", local addr: " << std::hex << meta.laddr << ", remote addres: " << meta.raddr << ", last: " << meta.lst << std::endl;
 
-		if(meta.op_code == RC_RDMA_READ_REQUEST)
+		// telconic: READ, WRITE or SEND
+		ev = event(meta.op_code, meta.qpn, meta.raddr, meta.len);
+		ev.imm = meta.imm;
+		tx_localTxMeta.write(ev);
+		if (meta.op_code != RC_RDMA_READ_REQUEST && meta.len != 0)
 		{
-			tx_localTxMeta.write(event(meta.op_code, meta.qpn, meta.raddr, meta.len));
-			//tx_localReadAddrFifo.write(mqInsertReq<ap_uint<64> >(meta.qpn, meta.laddr));
-		}
-		if(meta.op_code == RC_RDMA_WRITE_MIDDLE || meta.op_code == RC_RDMA_WRITE_FIRST ||
-			meta.op_code == RC_RDMA_WRITE_LAST || meta.op_code == RC_RDMA_WRITE_ONLY || meta.op_code == RC_SEND_ONLY ||
-            meta.op_code == RC_SEND_FIRST || meta.op_code == RC_SEND_MIDDLE || meta.op_code == RC_SEND_LAST)
-		{
-			tx_localTxMeta.write(event(meta.op_code, meta.qpn, meta.raddr, meta.len));
-			tx_local_memCmdFifo.write(memCmdInternal(meta.op_code, meta.qpn, meta.laddr, meta.len, meta.host, PKG_NR, meta.offs));	
+			tx_local_memCmdFifo.write(memCmdInternal(meta.op_code, meta.qpn, meta.laddr, meta.len, meta.host, PKG_NR, meta.offs));
 		}
 #ifdef RETRANS_EN
-		tx2retrans_insertAddrLen.write(retransAddrLen(meta.laddr, meta.raddr, meta.len, meta.lst, meta.offs, meta.host));
+		tx2retrans_insertAddrLen.write(retransAddrLen(meta.laddr, meta.raddr, meta.len, meta.lst, meta.offs, meta.host, meta.imm));
 #endif
 	}
 }
@@ -1217,10 +1222,10 @@ void mem_cmd_merger(
 		std::cout << "[MEM CMD MERGER " << INSTID << "]: reading local request, opcode - " << std::hex << cmd.op_code 
             << ", sync - " << cmd.sync << ", offs - " << cmd.offs << ", vaddr - " << cmd.addr << ", len - " << cmd.len << std::endl;
 
-		if(cmd.op_code == RC_RDMA_WRITE_ONLY)
+		if(cmd.op_code == RC_RDMA_WRITE_ONLY || cmd.op_code == RC_RDMA_WRITE_ONLY_WIT_IMD)
 		{
 			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_F, cmd.addr, cmd.len, cmd.sync, 0, cmd.offs));
-			pkgInfoFifo.write(pkgInfo(RETH, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
+			pkgInfoFifo.write(pkgInfo((cmd.op_code == RC_RDMA_WRITE_ONLY) ? RETH : IMMED, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
 		}
 		if(cmd.op_code == RC_RDMA_WRITE_FIRST)
 		{
@@ -1237,6 +1242,12 @@ void mem_cmd_merger(
 		{
 			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_F, cmd.addr, cmd.len, cmd.sync, 0, cmd.offs));
 			pkgInfoFifo.write(pkgInfo(RAW, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
+		}
+		// telconic: the immediate value has the size and the place of an AETH
+		if(cmd.op_code == RC_RDMA_WRITE_LAST_WITH_IMD || cmd.op_code == RC_SEND_LAST_WITH_IMD || cmd.op_code == RC_SEND_ONLY_WITH_IMD)
+		{
+			out.write(memCmd(cmd.op_code, cmd.qpn, PKG_F, cmd.addr, cmd.len, cmd.sync, 0, cmd.offs));
+			pkgInfoFifo.write(pkgInfo(AETH, ((cmd.len+(WIDTH/8)-1)/(WIDTH/8))));
 		}
 		if(cmd.op_code == RC_SEND_ONLY) 
 		{
@@ -1280,12 +1291,13 @@ void tx_pkg_arbiter(
 	stream<net_axis<WIDTH> >& s_axis_mem_read_data,
 	stream<net_axis<WIDTH> >& remoteReadData,
 	stream<net_axis<WIDTH> >& localReadData,
+	stream<net_axis<WIDTH> >& immPayFifo, // telconic: WRITE with RETH and immediate value
 	stream<net_axis<WIDTH> >& rawPayFifo
 ) {
 #pragma HLS inline off
 #pragma HLS pipeline II=1
 
-	enum mrpStateType{IDLE, FWD_AETH, FWD_RETH, FWD_RAW};
+	enum mrpStateType{IDLE, FWD_AETH, FWD_RETH, FWD_IMM, FWD_RAW};
 	static mrpStateType state = IDLE;
 	static ap_uint<8> wordCounter = 0;
 
@@ -1307,6 +1319,10 @@ void tx_pkg_arbiter(
 			else if (info.type == RETH)
 			{
 				state = FWD_RETH;
+			}
+			else if (info.type == IMMED)
+			{
+				state = FWD_IMM;
 			}
 			else
 			{
@@ -1350,6 +1366,25 @@ void tx_pkg_arbiter(
 			}
 			padLastWord<WIDTH>(currWord);
 			localReadData.write(currWord);
+		}
+		break;
+	case FWD_IMM:
+		if (!s_axis_mem_read_data.empty())
+		{
+			s_axis_mem_read_data.read(currWord);
+
+			wordCounter++;
+			if (currWord.last)
+			{
+				state = IDLE;
+			}
+			if (wordCounter == PMTU_WORDS)
+			{
+				currWord.last = 1;
+				state = IDLE;
+			}
+			padLastWord<WIDTH>(currWord);
+			immPayFifo.write(currWord);
 		}
 		break;
 	case FWD_RAW:
@@ -1396,7 +1431,7 @@ void meta_order(
 	{
 		rx_readEvenFifo.read(ev);
 		tx_orderedMetaFifo.write(ev);
-		if (ev.op_code != RC_ACK)
+		if (ev.op_code != RC_ACK && ev.length != 0)
 		{
 			orderFifo.write(true);
 		}
@@ -1405,7 +1440,7 @@ void meta_order(
 	{
 		tx_appMetaFifo.read(ev);
 		tx_orderedMetaFifo.write(ev);
-		if (ev.op_code != RC_RDMA_READ_REQUEST)
+		if (ev.op_code != RC_RDMA_READ_REQUEST && ev.length != 0)
 		{
 			orderFifo.write(false);
 		}
@@ -1435,7 +1470,7 @@ void meta_merger(
 		ap_uint<22> numPkg = 1;
 		if (ev.op_code == RC_RDMA_READ_REQUEST)
 		{
-			numPkg = (ev.length+(PMTU-1)) / PMTU;
+			numPkg = readPkgs(ev.length);
 		}
 
 		tx_connTable_req.write(ev.qpn(15, 0));
@@ -1591,6 +1626,7 @@ void generate_exh(
 	static txMsnRsp msnMeta;
 	ap_uint<16> udpLen;
 	txPacketInfo info;
+	info.isImm = false;
 
 	switch(ge_state)
 	{
@@ -1616,9 +1652,7 @@ void generate_exh(
 			}
 #ifdef RETRANS_EN
 			//TODO PART HIST
-			if (meta.op_code == RC_RDMA_WRITE_ONLY || meta.op_code == RC_RDMA_WRITE_FIRST || meta.op_code == RC_RDMA_WRITE_MIDDLE || meta.op_code == RC_RDMA_WRITE_LAST || 
-				meta.op_code == RC_RDMA_READ_REQUEST ||
-				meta.op_code == RC_SEND_ONLY || meta.op_code == RC_SEND_FIRST || meta.op_code == RC_SEND_MIDDLE || meta.op_code == RC_SEND_LAST)
+			if (!checkIfResponse(meta.op_code))
 			{
 				txSetTimer_req.write(meta.qpn);
 			}
@@ -1638,14 +1672,20 @@ void generate_exh(
 			switch(meta.op_code)
 			{
 			case RC_RDMA_WRITE_ONLY:
+			case RC_RDMA_WRITE_ONLY_WIT_IMD:
 			case RC_RDMA_WRITE_FIRST:
 			{
-				// [BTH][RETH][PayLd]
+				// [BTH][RETH][PayLd], [BTH][RETH][ImmDt][PayLd]
+				bool hasImm = checkIfImmediate(meta.op_code);
 				rdmaHeader.setVirtualAddress(meta.addr);
 				rdmaHeader.setLength(meta.length); //TODO Move up??
 				rdmaHeader.setRemoteKey(msnMeta.r_key);
 				ap_uint<8> remainingLength = rdmaHeader.consumeWord(sendWord.data);
-				sendWord.keep = ~0;
+				sendWord.data(159, 128) = reverse(meta.imm);
+				// without data only the headers are valid
+				sendWord.keep = 0;
+				sendWord.keep((RETH_SIZE/8)-1, 0) = 0xFFFF;
+				sendWord.keep(19, 16) = hasImm ? 0xF : 0;
 				sendWord.last = (remainingLength == 0);
 				std::cout << "[GENERATE EXH " << INSTID << "]: RDMA_WRITE_ONLY/FIRST" << std::endl;
 #ifdef DBG_FULL
@@ -1660,8 +1700,9 @@ void generate_exh(
 				if (!metaWritten) //TODO we are losing 1 cycle here
 				{
 					info.isAETH = false;
+					info.isImm = hasImm;
 					info.hasHeader = true;
-					info.hasPayload = (meta.length != 0); //TODO should be true
+					info.hasPayload = (meta.length != 0);
 					packetInfoFifo.write(info);
 
 					//BTH: 12, RETH: 16, PayLd: x, ICRC: 4
@@ -1670,7 +1711,7 @@ void generate_exh(
 					{
 						payloadLen = PMTU;
 					}
-					udpLen = 12+16+payloadLen+padCount(meta.op_code, meta.length)+4; //TODO dma_len can be much larger, for multiple packets we need to split this into multiple packets
+					udpLen = 12+16+(hasImm ? 4 : 0)+payloadLen+padCount(meta.op_code, meta.length)+4; //TODO dma_len can be much larger, for multiple packets we need to split this into multiple packets
 					lengthFifo.write(udpLen);
 					//Store meta for retransmit
 					metaWritten = true;
@@ -1685,13 +1726,39 @@ void generate_exh(
             case RC_SEND_LAST:
 				// [BTH][PayLd]
 				info.isAETH = false;
-				info.hasHeader = false;
-				info.hasPayload = (meta.length != 0); //TODO should be true
+				info.hasHeader = (meta.length == 0);
+				info.hasPayload = (meta.length != 0);
 				packetInfoFifo.write(info);
+				if (meta.length == 0)
+				{
+					// telconic: an empty word to carry the BTH
+					sendWord.data = 0;
+					sendWord.keep = 0;
+					sendWord.last = 1;
+					output.write(sendWord);
+				}
 				//BTH: 12, PayLd: x, Pad: 0-3, ICRC: 4
 				udpLen = 12+meta.length+padCount(meta.op_code, meta.length)+4;
 				lengthFifo.write(udpLen);
 				//Store meta for retransmit
+				ge_state = META;
+				break;
+			case RC_RDMA_WRITE_LAST_WITH_IMD:
+			case RC_SEND_ONLY_WITH_IMD:
+			case RC_SEND_LAST_WITH_IMD:
+				// [BTH][ImmDt][PayLd]
+				info.isAETH = true;
+				info.hasHeader = true;
+				info.hasPayload = (meta.length != 0);
+				packetInfoFifo.write(info);
+				sendWord.data = 0;
+				sendWord.data(31, 0) = reverse(meta.imm);
+				sendWord.keep = 0xF;
+				sendWord.last = 1;
+				output.write(sendWord);
+				//BTH: 12, ImmDt: 4, PayLd: x, Pad: 0-3, ICRC: 4
+				udpLen = 12+4+meta.length+padCount(meta.op_code, meta.length)+4;
+				lengthFifo.write(udpLen);
 				ge_state = META;
 				break;
 			case RC_RDMA_READ_REQUEST:
@@ -1830,13 +1897,14 @@ void append_payload(
 	stream<net_axis<WIDTH> >&	tx_headerFifo,
 	stream<net_axis<WIDTH> >&	tx_aethPayloadFifo,
 	stream<net_axis<WIDTH> >&	tx_rethPayloadFifo,
+	stream<net_axis<WIDTH> >&	tx_immPayloadFifo,
 	stream<net_axis<WIDTH> >&	tx_rawPayloadFifo,
 	stream<net_axis<WIDTH> >&	tx_packetFifo
 ) {
 #pragma HLS inline off
 #pragma HLS pipeline II=1
 
-	enum fsmState {INFO, HEADER, AETH_PAYLOAD, RETH_PAYLOAD, RAW_PAYLOAD};
+	enum fsmState {INFO, HEADER, AETH_PAYLOAD, RETH_PAYLOAD, IMM_PAYLOAD, RAW_PAYLOAD};
 	static fsmState state = INFO;
 	static net_axis<WIDTH> prevWord;
 	net_axis<WIDTH> currWord;
@@ -1891,6 +1959,10 @@ void append_payload(
 					{
 						state = AETH_PAYLOAD;
 						std::cout << "[APPEND PAYLOAD " << INSTID << "]: moving to state AETH_PAYLOAD" << std::endl;
+					}
+					else if (info.isImm)
+					{
+						state = IMM_PAYLOAD;
 					}
 					else //RETH
 					{
@@ -1958,6 +2030,22 @@ void append_payload(
 			{
 				state = INFO;
 				std::cout << "[APPEND PAYLOAD " << INSTID << "]: moving state INFO" << std::endl;
+			}
+		}
+		break;
+	case IMM_PAYLOAD:
+		if (!tx_immPayloadFifo.empty())
+		{
+			tx_immPayloadFifo.read(sendWord);
+			if (firstPayload)
+			{
+				sendWord.data(159, 0) = prevWord.data(159, 0);
+				firstPayload = false;
+			}
+			tx_packetFifo.write(sendWord);
+			if (sendWord.last)
+			{
+				state = INFO;
 			}
 		}
 		break;
@@ -2710,6 +2798,10 @@ void ib_transport_protocol(
 	#pragma HLS STREAM depth=4 variable=tx_split2aethShift
 	#pragma HLS STREAM depth=4 variable=tx_split2rethMerge
 	#pragma HLS STREAM depth=4 variable=tx_rethMerge2rethShift
+	static stream<net_axis<WIDTH> > tx_split2immShift("tx_split2immShift");
+	static stream<net_axis<WIDTH> > tx_immShift2payFifo("tx_immShift2payFifo");
+	#pragma HLS STREAM depth=4 variable=tx_split2immShift
+	#pragma HLS STREAM depth=2 variable=tx_immShift2payFifo
 
 	local_req_handler<INSTID>(
 		s_axis_sq_meta,
@@ -2728,6 +2820,7 @@ void ib_transport_protocol(
 		s_axis_mem_read_data,
 		tx_split2aethShift,
 		tx_rethMerge2rethShift,
+		tx_split2immShift,
 		tx_rawPayFifo
 	);
 
@@ -2747,6 +2840,7 @@ void ib_transport_protocol(
 	lshiftWordByOctet<WIDTH,12,INSTID>(((AETH_SIZE%WIDTH)/8), tx_split2aethShift, tx_aethShift2payFifo);
 	//Shift payload another 12 bytes for RETH (data from application)
 	lshiftWordByOctet<WIDTH,13,INSTID>(((RETH_SIZE%WIDTH)/8), tx_rethMerge2rethShift, tx_rethShift2payFifo);
+	lshiftWordByOctet<WIDTH,14,INSTID>(((RETH_SIZE+IMMDT_SIZE)/8), tx_split2immShift, tx_immShift2payFifo);
 
 	//Generate EXH
 	generate_exh<WIDTH, INSTID>(	
@@ -2763,7 +2857,7 @@ void ib_transport_protocol(
 	);
 
 	// Append payload to AETH or RETH
-	append_payload<WIDTH, INSTID>(tx_packetInfoFifo, tx_exh2payFifo, tx_aethShift2payFifo, tx_rethShift2payFifo, tx_rawPayFifo, tx_exh2shiftFifo);
+	append_payload<WIDTH, INSTID>(tx_packetInfoFifo, tx_exh2payFifo, tx_aethShift2payFifo, tx_rethShift2payFifo, tx_immShift2payFifo, tx_rawPayFifo, tx_exh2shiftFifo);
 
 	// BTH: 12 bytes
 	lshiftWordByOctet<WIDTH,11,INSTID>(((BTH_SIZE%WIDTH)/8), tx_exh2shiftFifo, tx_shift2ibhFifo);

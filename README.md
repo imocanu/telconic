@@ -71,11 +71,12 @@ vivado/project.sh --board as02mc04 --rdma --synth
 Without it, RDMA requests complete with an error. `tb/rdma/run.sh` tests two RDMA blocks
 connected back to back in the Vivado simulator, including lost and damaged packets. Limits:
 
-- WRITE, READ and SEND work. QPs 0 to 15 have a receive queue for 16 incoming SENDs each.
+- WRITE, READ and SEND work, also with immediate data. QPs 0 to 15 have a receive queue for
+  16 incoming messages each.
 - IPv4 only, 4096-byte path MTU, up to 4 queue pairs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
-- On the AS02MC04 the design uses 72% of the LUTs and meets timing, with little margin
-  (0.025 ns).
+- On the AS02MC04 the design uses 75% of the LUTs and meets timing, with little margin
+  (0.008 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
 

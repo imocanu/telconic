@@ -8,6 +8,9 @@
  * takes; anything else fails the check. Packets longer than MAX_BEATS are
  * dropped as well.
  *
+ * The shortest packet, a SEND without data, is shorter than an Ethernet frame
+ * may be. The bytes added to the frame are removed here.
+ *
  * 16 bytes are checked per cycle (32 Gbit/s at 250 MHz), the last 0 to 12 bytes
  * of a packet 4 at a time.
  */
@@ -69,6 +72,10 @@ assign s_axis.tready = !last_reg && !eval_reg && (sh_cnt_reg == 0 || sh_cnt_reg 
 
 wire accept = s_axis.tvalid && s_axis.tready;
 
+// IPv4, UDP, BTH and ICRC: 44 bytes, 46 with the padding. The others are longer.
+wire in_padded = first_reg && s_axis.tlast && s_axis.tdata[2*8 +: 16] == {8'd44, 8'd0};
+wire [KEEP_W-1:0] in_keep = in_padded ? s_axis.tkeep & KEEP_W'({44{1'b1}}) : s_axis.tkeep;
+
 logic [4:0] in_words;
 logic       in_keep_bad;
 
@@ -76,8 +83,8 @@ always_comb begin
     in_words = '0;
     in_keep_bad = 1'b0;
     for (int i = 0; i < WORDS; i++) begin
-        in_words = in_words + 5'(s_axis.tkeep[i*4]);
-        in_keep_bad = in_keep_bad || (s_axis.tkeep[i*4 +: 4] != {4{s_axis.tkeep[i*4]}});
+        in_words = in_words + 5'(in_keep[i*4]);
+        in_keep_bad = in_keep_bad || (in_keep[i*4 +: 4] != {4{in_keep[i*4]}});
     end
 end
 
@@ -146,7 +153,7 @@ logic                   out_valid_reg = 1'b0;
 
 always_ff @(posedge clk) begin
     if (accept && !too_long) begin
-        mem[wr_ptr_reg[ADDR_W-1:0]] <= {s_axis.tlast, s_axis.tkeep, s_axis.tdata};
+        mem[wr_ptr_reg[ADDR_W-1:0]] <= {s_axis.tlast, in_keep, s_axis.tdata};
     end
 end
 

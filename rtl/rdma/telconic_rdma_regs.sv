@@ -54,7 +54,8 @@
  *                             QP into the error state.
  *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
  *   0x0200-0x0218, 0x021C  SQ[0..6], SQ_COMMIT
- *   0x0240-0x024C, 0x0250  RQ[0..3], RQ_COMMIT: one buffer for an incoming SEND.
+ *   0x0240-0x024C, 0x0250  RQ[0..3], RQ_COMMIT: one buffer for an incoming SEND, or
+ *                             for the completion of an incoming WRITE with immediate.
  *                             Write the QP context first; it empties the queue.
  *   0x0300  CQ_COUNT      RO
  *   0x0304  CQ_POP        RO  read pops one cqe_t (0 when empty):
@@ -63,7 +64,9 @@
  *                             [8:1] with error, the reason: 1 request not supported,
  *                             2 no answer, 3 refused by the other side, 4 QP failed
  *                             earlier or stopped, 5 message longer than its buffer
+ *                             Opcodes 3, 5 (SEND), 9 and 11 (WRITE): with immediate data
  *   0x0308  CQ_LEN        RO  bytes received, of the entry popped last
+ *   0x030C  CQ_IMM        RO  immediate data, of the entry popped last
  *
  *   0x0400 + 32*n  NEIGH[n]: +0x00..+0x0C IP words 0..3 (IPv4 in word 0),
  *                  +0x10 MAC_LO, +0x14 [15:0] MAC_HI, [30] IPv6, [31] valid
@@ -238,6 +241,7 @@ logic [31:0] qp_conn_stage_reg[QP_CONN_WORDS];
 logic [31:0] sq_stage_reg[SQ_WORDS];
 logic [31:0] rq_stage_reg[RQ_WORDS];
 logic [31:0] cq_len_reg = '0;
+logic [31:0] cq_imm_reg = '0;
 
 neigh_t neigh_reg[NEIGH_N];
 mr_t    mr_reg[N_MR];
@@ -605,10 +609,12 @@ always_ff @(posedge clk) begin
                 if (cq_fifo_m_valid) begin
                     s_axil_rdata_reg <= cq_fifo_m_data[31:0];
                     cq_len_reg <= cq_fifo_m_data[63:32];
+                    cq_imm_reg <= cq_fifo_m_data[95:64];
                     cq_pop_reg <= 1'b1;
                 end
             end
             16'h0308: s_axil_rdata_reg <= cq_len_reg;
+            16'h030C: s_axil_rdata_reg <= cq_imm_reg;
             16'h0600: s_axil_rdata_reg <= {30'd0, cc_cfg_reg.rp_en, cc_cfg_reg.np_en};
             16'h0604: s_axil_rdata_reg <= 32'(cc_cfg_reg.line_rate);
             16'h0608: s_axil_rdata_reg <= 32'(cc_cfg_reg.min_rate);
