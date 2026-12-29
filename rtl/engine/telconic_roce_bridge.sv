@@ -50,6 +50,7 @@ module telconic_roce_bridge
     input  telconic_pkg::rq_wqe_t     s_rq,
     input  wire logic                 s_rq_valid,
     output wire logic                 s_rq_ready,
+    output wire logic [2**telconic_pkg::RQ_QP_W-1:0] rq_room,
 
     output telconic_pkg::cqe_t        m_cq,
     output wire logic                 m_cq_valid,
@@ -166,6 +167,7 @@ rq_inst (
     .s_rq(s_rq),
     .s_rq_valid(s_rq_valid),
     .s_rq_ready(s_rq_ready),
+    .rq_room(rq_room),
     .s_axis_rx(axis_rx_crc),
     .m_axis_rx(axis_rx_rq),
     .s_wr_req(stack_wr_req),

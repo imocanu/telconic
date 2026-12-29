@@ -7,7 +7,10 @@
 `timescale 1ns / 1ps
 
 module tb_node #(
-    parameter int ID = 0
+    parameter int ID = 0,
+    // bytes per segment of the staging RAM: 64 with 512-bit PCIe (VCU118), 32 with
+    // 256-bit PCIe (AS02MC04)
+    parameter int SEG_B = 64
 )
 (
     input  wire logic   clk,
@@ -21,7 +24,6 @@ import telconic_pkg::*;
 
 localparam int MEM_BYTES = 1 << 20;
 localparam int SEGS = 2;
-localparam int SEG_B = 64;
 localparam int ROW_B = SEGS*SEG_B;
 localparam int SEG_AW = 16 - $clog2(ROW_B);
 
@@ -33,9 +35,14 @@ int bad_access = 0;
 int null_access = 0;
 // extra time for every host write, in clock cycles
 int wr_delay = 0;
+// a read of this address fails
+longint unsigned rd_err_addr = 0;
+// reads of work queue entries, and the most entries in one
+int wq_reads = 0;
+int wq_max = 0;
 
 telconic_axil_if #(.DATA_W(32), .ADDR_W(16)) axil();
-telconic_dma_desc_if #(.SRC_ADDR_W(64), .DST_ADDR_W(16), .LEN_W(20), .TAG_W(8)) rd_desc();
+telconic_dma_desc_if #(.SRC_ADDR_W(64), .DST_ADDR_W(16), .DST_SEL_EN(1), .DST_SEL_W(2), .LEN_W(20), .TAG_W(8)) rd_desc();
 telconic_dma_desc_if #(.SRC_ADDR_W(16), .DST_ADDR_W(64), .LEN_W(20), .TAG_W(8)) wr_desc();
 telconic_dma_ram_if #(.SEGS(SEGS), .SEG_ADDR_W(SEG_AW), .SEG_DATA_W(SEG_B*8)) ram();
 
@@ -91,6 +98,7 @@ initial begin
     longint unsigned a;
     int len, off, n;
     logic [7:0] tag;
+    logic [1:0] sel;
     bit ok;
     rd_desc.req_ready = 1'b0;
     rd_desc.sts_valid = 1'b0;
@@ -103,24 +111,32 @@ initial begin
         a = rd_desc.req_src_addr;
         len = rd_desc.req_len;
         off = rd_desc.req_dst_addr;
+        sel = rd_desc.req_dst_sel;
         tag = rd_desc.req_tag;
         ok = in_mem(a, len);
         repeat (20) @(posedge clk);
-        for (int row = 0; row < len; row += ROW_B) begin
+        if (sel != 0) begin
+            wq_reads++;
+            if (len > wq_max) wq_max = len;
+        end
+        // work queue entries arrive in two pieces, cut at any 32-bit word, with other
+        // data in the bytes that are not enabled
+        for (int row = 0, part = 0, cut = 4*$urandom_range(31); row < len; ) begin
             for (int s = 0; s < SEGS; s++) begin
                 logic [SEG_B*8-1:0] d;
                 logic [SEG_B-1:0]   be;
-                d = '0;
+                d = sel != 0 ? {16{$urandom}} : '0;
                 be = '0;
                 for (int b = 0; b < SEG_B; b++) begin
                     n = row + s*SEG_B + b;
-                    if (n < len) begin
+                    if (n < len && (sel == 0 || (n < cut) == (part == 0))) begin
                         d[b*8 +: 8] = ok ? mem[a+n] : 8'h00;
                         be[b] = 1'b1;
                     end
                 end
                 ram.wr_cmd_data[s] <= d;
                 ram.wr_cmd_be[s] <= be;
+                ram.wr_cmd_sel[s] <= sel;
                 ram.wr_cmd_addr[s] <= SEG_AW'((off + row)/ROW_B);
                 ram.wr_cmd_valid[s] <= |be;
             end
@@ -130,11 +146,16 @@ initial begin
                     if (ram.wr_cmd_ready[s]) ram.wr_cmd_valid[s] <= 1'b0;
                 #1;
             end while (|ram.wr_cmd_valid);
+            if (sel != 0 && part == 0) part = 1;
+            else begin
+                row += ROW_B;
+                part = 0;
+            end
         end
         repeat (8) @(posedge clk);
         rd_desc.sts_tag <= tag;
         rd_desc.sts_len <= 20'(len);
-        rd_desc.sts_error <= '0;
+        rd_desc.sts_error <= rd_err_addr != 0 && a == rd_err_addr ? 4'd4 : '0;
         rd_desc.sts_valid <= 1'b1;
         @(posedge clk);
         rd_desc.sts_valid <= 1'b0;
@@ -268,12 +289,79 @@ task automatic set_mr(input int n, input longint unsigned va, input longint unsi
     wr(b + 24, {29'd0, r, w, 1'b1});
 endtask
 
+// Work queues in host memory; t: 0 requests, 1 receive buffers
+localparam int WQE_B[2] = '{32, 16};
+longint unsigned wq_base[32];
+int wq_log2[32] = '{default: 0};    // 0: the queue is not used
+int wq_prod[32];
+
+task automatic wq_setup(input int t, input int qpn, input longint unsigned base, input int log2);
+    logic [15:0] b;
+    int q;
+    q = 16*t + qpn;
+    b = 16'h1000 + 16'(32*q);
+    // entries that software did not write are poison
+    for (int k = 0; k < (WQE_B[t] << log2); k++) mem[base+k] = 8'hFF;
+    wq_base[q] = base;
+    wq_log2[q] = log2;
+    wq_prod[q] = 0;
+    wr(b + 0, base[31:0]);
+    wr(b + 4, base[63:32]);
+    wr(b + 8, {1'b1, 27'd0, 4'(log2)});
+endtask
+
+task automatic wq_stat(input int t, input int qpn, output logic [31:0] st);
+    rd(16'h1010 + 16'(32*(16*t + qpn)), st);
+endtask
+
+// stop a queue and wait until nothing of it is left
+task automatic wq_stop(input int t, input int qpn);
+    logic [31:0] st;
+    wr(16'h1008 + 16'(32*(16*t + qpn)), 0);
+    do wq_stat(t, qpn, st); while (st[30]);
+    wq_log2[16*t + qpn] = 0;
+endtask
+
+task automatic wq_db(input int t, input int qpn);
+    wr(16'h100C + 16'(32*(16*t + qpn)), {16'd0, 16'(wq_prod[16*t + qpn])});
+endtask
+
+// write one entry, when there is a free one; the card knows of it after wq_db
+task automatic wq_put(input int t, input int qpn, input logic [255:0] e);
+    logic [31:0] st;
+    longint unsigned a;
+    int q, used;
+    q = 16*t + qpn;
+    // (in a variable of its own: xsim gets a comparison of nested casts wrong)
+    do begin
+        wq_stat(t, qpn, st);
+        used = (wq_prod[q] - int'(st[15:0])) & 'hFFFF;
+    end while (used >= (1 << wq_log2[q]) && !st[31]);
+    a = wq_base[q] + WQE_B[t]*(wq_prod[q] % (1 << wq_log2[q]));
+    for (int k = 0; k < WQE_B[t]; k++) mem[a+k] = e[k*8 +: 8];
+    wq_prod[q]++;
+endtask
+
+function automatic logic [255:0] sq_entry(input logic [4:0] op, input longint unsigned laddr,
+        input longint unsigned raddr, input int len, input bit signal = 1'b1, input logic [31:0] imm = 0);
+    return {32'd0, 32'(len), 64'(raddr), 64'(laddr), imm, 23'd0, signal, 3'd0, op};
+endfunction
+
+function automatic logic [255:0] rq_entry(input longint unsigned addr, input int len);
+    return 256'({32'd0, 32'(len), 64'(addr)});
+endfunction
+
 task automatic post(input logic [4:0] op, input logic [15:0] qpn, input longint unsigned laddr,
         input longint unsigned raddr, input int len, input bit signal = 1'b1,
         input logic [31:0] imm = 0);
     sq_wqe_t q;
     logic [223:0] w;
     logic [31:0] st;
+    if (qpn < 16 && wq_log2[qpn[3:0]] != 0) begin
+        wq_put(0, int'(qpn), sq_entry(op, laddr, raddr, len, signal, imm));
+        wq_db(0, int'(qpn));
+        return;
+    end
     q = '0;
     q.opcode = op;
     q.qpn = qpn;
@@ -293,6 +381,16 @@ task automatic post_recv(input logic [15:0] qpn, input longint unsigned addr, in
     rq_wqe_t r;
     logic [127:0] w;
     logic [31:0] st;
+    if (qpn < 16 && wq_log2[16 + qpn[3:0]] != 0) begin
+        wq_put(1, int'(qpn), rq_entry(addr, len));
+        wq_db(1, int'(qpn));
+        // the sender must not be faster than the card, except when its queue is full
+        for (int k = 0; k < 20; k++) begin
+            wq_stat(1, int'(qpn), st);
+            if (st[15:0] == 16'(wq_prod[16 + qpn[3:0]])) break;
+        end
+        return;
+    end
     r.qpn = qpn;
     r.addr = addr;
     r.len = len;

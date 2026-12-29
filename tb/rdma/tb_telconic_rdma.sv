@@ -14,12 +14,15 @@
  * requests. run.sh runs them all at the same time.
  * 28 to 31 immediate data and requests without data, 32 reset with requests in flight.
  * 33 to 36 completion queues in host memory.
- * +stall stops the link at random.
+ * 37 to 41 work queues in host memory.
+ * +stall stops the link at random. SEG_B = 32: staging RAM as with 256-bit PCIe.
  */
 
 `timescale 1ns / 1ps
 
-module tb_telconic_rdma;
+module tb_telconic_rdma #(
+    parameter int SEG_B = 64
+);
 
 import telconic_pkg::*;
 
@@ -31,8 +34,8 @@ always #2 clk = !clk;
 
 telconic_axis_if #(.DATA_W(512), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) tx[2](), rx[2]();
 
-tb_node #(.ID(0)) n0(.clk(clk), .rst(rst), .s_axis_net_rx(rx[0]), .m_axis_net_tx(tx[0]));
-tb_node #(.ID(1)) n1(.clk(clk), .rst(rst), .s_axis_net_rx(rx[1]), .m_axis_net_tx(tx[1]));
+tb_node #(.ID(0), .SEG_B(SEG_B)) n0(.clk(clk), .rst(rst), .s_axis_net_rx(rx[0]), .m_axis_net_tx(tx[0]));
+tb_node #(.ID(1), .SEG_B(SEG_B)) n1(.clk(clk), .rst(rst), .s_axis_net_rx(rx[1]), .m_axis_net_tx(tx[1]));
 
 int errors = 0;
 int pkts[2] = '{0, 0};
@@ -522,6 +525,17 @@ task automatic ring_guard(input longint unsigned base, input int bytes, input bi
         else if (n0.mem[base+k] != 8'hEE) bad++;
     end
     if (bad != 0) fail($sformatf("%0d bytes around the queue changed", bad));
+endtask
+
+// STATUS of a work queue of node i, when it is not busy
+task automatic check_wq(input string what, input int i, input int t, input int qpn, input int done, input bit err = 1'b0, input bit en = 1'b1);
+    logic [31:0] v;
+    v = '1;
+    while (v[30]) begin
+        if (i == 0) n0.wq_stat(t, qpn, v);
+        else n1.wq_stat(t, qpn, v);
+    end
+    if (v != {err, 1'b0, en, 13'd0, 16'(done)}) fail($sformatf("%s: STATUS %h of queue %0d.%0d, expected %0d entries", what, v, t, qpn, done));
 endtask
 
 initial begin
@@ -1434,6 +1448,250 @@ initial begin
     mixed("READ data lost", 20000, 9000, 3);
     n0.counter(24, c); n1.counter(24, c2);
     if (c + c2 != 0) fail("entries lost");
+    end
+
+    if (part == 37) begin
+    n0.rd(16'h000C, v);
+    if (v[27:24] != 4) fail("CAPS2: number of work queues");
+    // the normal tests with everything in host memory, in small rings that wrap
+    for (int q = 1; q < 3; q++) begin
+        n0.wq_setup(0, q, 'h4000 + q*'h200, 1 + q);
+        n1.wq_setup(1, q, 'h4000 + q*'h200, 3);
+        n0.cq_map(q, 1, 1);
+        n1.cq_map(q, 2, 2);
+    end
+    n0.cq_setup(1, 'h8000, 4);
+    n1.cq_setup(2, 'h9000, 4);
+    n0.poll_n = 1;
+    n1.poll_n = 2;
+    xfer("WRITE", 0, 1, 5000);
+    xfer("READ", 1, 1, 20000, 13, 7);
+    send("SEND", 1, 9000);
+    send("SEND, second QP", 2, 20000);
+    imm("", 0, 1, 5000);
+    imm("", 1, 2, 100);
+    no_data("");
+    xfer("WRITE, more packets than the window", 0, 1, 100000);
+    expect_error("unknown request is refused", 5'd5, 64);
+    mixed("READs and WRITEs", 3000, 1000, 3);
+    medley("all kinds of requests on two QPs", 3);
+    n1.rd(16'h0020, v);
+    if (v[9:8] != 0) fail("receive buffer refused");
+    if (n0.wq_reads == 0 || n1.wq_reads == 0) fail("nothing read from the queues");
+    end
+
+    if (part == 38) begin
+    // 40 receive buffers with one doorbell, the card holds 16; 40 SENDs in a ring of 32
+    e0 = errors;
+    n1.wq_setup(1, 1, 'h4000, 6);
+    n0.wq_setup(0, 1, 'h5000, 5);
+    clear('h80000, 40*256);
+    for (int j = 0; j < 40; j++) begin
+        fill('h20000 + j*256, 100+j, 90+j);
+        n1.wq_put(1, 1, n1.rq_entry('h80000 + j*256, 128+16));
+    end
+    n1.wq_db(1, 1);
+    #3us;
+    n1.wq_stat(1, 1, v);
+    if (v[15:0] < 13 || v[15:0] > 16) fail($sformatf("%0d buffers on the card", v[15:0]));
+    for (int j = 0; j < 40; j++) begin
+        if (j == 32) n0.wq_db(0, 1);
+        n0.wq_put(0, 1, n0.sq_entry(SQ_OP_SEND, 'h20000 + j*256, 0, 100+j));
+        if (j == 30) n0.wq_db(0, 1);
+        if (j == 31) n0.wq_db(0, 1);
+    end
+    n0.wq_db(0, 1);
+    for (int j = 0; j < 40; j++) expect_recv(1, 100+j);
+    for (int j = 0; j < 40; j++) check_data('h80000 + j*256, 100+j, 90+j, 144);
+    repeat (40) expect_sent();
+    expect_quiet();
+    check_wq("receive buffers", 1, 1, 1, 40);
+    check_wq("requests", 0, 0, 1, 40);
+    n1.rd(16'h0020, v);
+    if (v[9:8] != 0) fail("receive buffer refused");
+    n1.counter(20, c);
+    if (c != 0) fail("SEND dropped");
+    // several entries at once, and never more than fit in a slot
+    if (n0.wq_max != 128 || n1.wq_max != 64) fail($sformatf("reads of up to %0d and %0d bytes", n0.wq_max, n1.wq_max));
+    $display("%-4s 40 SENDs, 40 buffers", errors == e0 ? "ok" : "FAIL");
+
+    // requests of one QP in host memory, of the other through the registers
+    e0 = errors;
+    for (int j = 0; j < 12; j++) begin
+        n0.wq_put(0, 1, n0.sq_entry(SQ_OP_WRITE, 'h20000, 'h80000, 3000));
+        if (j % 4 == 3) n0.wq_db(0, 1);
+        n0.post(SQ_OP_WRITE, 2, 'h20000, 'h90000, 200);
+    end
+    c = 0; c2 = 0;
+    repeat (24) begin
+        n0.poll_cq(e, ok);
+        if (!ok || e.error || e.recv) fail("request did not complete");
+        else if (e.qpn == 1) c++;
+        else c2++;
+    end
+    if (c != 12 || c2 != 12) fail($sformatf("%0d and %0d completions", c, c2));
+    $display("%-4s one QP in host memory, one in registers", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 39) begin
+    // errors stop only their queue
+    e0 = errors;
+    n0.wq_setup(0, 1, 'h4000, 3);
+    n0.wq_setup(0, 2, 'h5000, 3);
+    // the second read fails: 4 requests of this queue, 6 of the other
+    n0.rd_err_addr = 'h4000 + 4*32;
+    for (int j = 0; j < 7; j++) n0.wq_put(0, 1, n0.sq_entry(SQ_OP_WRITE, 'h20000, 'h80000, 64));
+    for (int j = 0; j < 6; j++) n0.wq_put(0, 2, n0.sq_entry(SQ_OP_WRITE, 'h20000, 'h80000, 64));
+    n0.wq_db(0, 1);
+    n0.wq_db(0, 2);
+    c = 0; c2 = 0;
+    repeat (10) begin
+        n0.poll_cq(e, ok);
+        if (!ok || e.error) fail("request did not complete");
+        else if (e.qpn == 1) c++;
+        else c2++;
+    end
+    if (c != 4 || c2 != 6) fail($sformatf("%0d and %0d completions, expected 4 and 6", c, c2));
+    expect_quiet();
+    check_wq("read error", 0, 0, 1, 4, 1);
+    check_wq("other queue", 0, 0, 2, 6);
+    n0.counter(25, c);
+    if (c != 1) fail($sformatf("%0d errors counted, expected 1", c));
+    // a stopped queue takes nothing
+    n0.wq_db(0, 1);
+    #5us;
+    expect_quiet();
+    check_wq("stopped by an error", 0, 0, 1, 4, 1);
+    n0.rd_err_addr = 0;
+    n0.wq_stop(0, 1);
+    n0.wq_setup(0, 1, 'h4000, 3);
+    xfer("WRITE after a read error", 0, 1, 5000);
+    // doorbell ahead of the ring
+    n0.wq_prod[1] = 10;
+    n0.wq_db(0, 1);
+    #5us;
+    expect_quiet();
+    check_wq("wrong doorbell", 0, 0, 1, 1, 1);
+    n0.wq_stop(0, 1);
+    n0.wq_setup(0, 1, 'h4000, 3);
+    xfer("WRITE after a wrong doorbell", 0, 1, 5000);
+    xfer("WRITE on the other QP", 0, 2, 5000);
+    // no doorbell before the setup, none after the stop
+    n0.wq_stop(0, 2);
+    n0.wq_prod[2] = 3;
+    n0.wq_db(0, 2);
+    #5us;
+    expect_quiet();
+    check_wq("not enabled", 0, 0, 2, 0, 0, 0);
+    n0.counter(25, c);
+    if (c != 2) fail($sformatf("%0d errors counted, expected 2", c));
+    $display("%-4s errors stop only their queue", errors == e0 ? "ok" : "FAIL");
+
+    // stopped with entries on their way: whole requests or nothing
+    e0 = errors;
+    for (int k = 0; k < 12; k++) begin
+        n0.wq_setup(0, 1, 'h4000, 3);
+        for (int j = 0; j < 8; j++) n0.wq_put(0, 1, n0.sq_entry(SQ_OP_WRITE, 'h20000, 'h80000, 64));
+        n0.wq_db(0, 1);
+        repeat (k*12) @(posedge clk);
+        n0.wq_stop(0, 1);
+        c = 0;
+        ok = 1;
+        while (ok) begin
+            n0.poll_cq(e, ok, 6);
+            if (ok) c++;
+            if (ok && (e.error || e.qpn != 1)) fail("completion of a stopped queue");
+        end
+        if (c > 8) fail("more completions than requests");
+    end
+    n0.wq_setup(0, 1, 'h4000, 3);
+    xfer("WRITE after the queue was stopped", 0, 1, 5000);
+    $display("%-4s stopped at different times", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 40) begin
+    // the longest way around: all in host memory, slow, with lost packets
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
+    for (int q = 1; q < 3; q++) begin
+        n0.wq_setup(0, q, 'h4000 + q*'h400, 4);
+        n1.wq_setup(1, q, 'h4000 + q*'h400, 4);
+        n0.cq_map(q, 4, 4);
+        n1.cq_map(q, 5, 5);
+    end
+    n0.cq_setup(4, 'h8000, 6);
+    n1.cq_setup(5, 'h9000, 6);
+    n0.poll_n = 4;
+    n1.poll_n = 5;
+    n0.wr_delay = 60;
+    n1.wr_delay = 60;
+    medley("random requests", 4, 300);
+    for (int j = 0; j < 3; j++) begin
+        p0 = pkts[0]; drop_at[0] = p0 + $urandom_range(12);
+        p0 = pkts[1]; drop_at[1] = p0 + $urandom_range(12);
+        medley("random requests, two packets lost", 1, 3000);
+    end
+    end
+
+    if (part == 41) begin
+    // Requests wait for receive buffers on both sides. The buffers must get past them.
+    e0 = errors;
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd15});
+    n1.wr(16'h0058, {16'd40, 12'd40, 4'd15});
+    n0.wq_setup(0, 1, 'h4000, 5); n0.wq_setup(1, 1, 'h5000, 5);
+    n1.wq_setup(0, 1, 'h4000, 5); n1.wq_setup(1, 1, 'h5000, 5);
+    for (int j = 0; j < 30; j++) begin
+        n0.wq_put(0, 1, n0.sq_entry(SQ_OP_SEND, 'h20000, 0, 4096, 0));
+        n1.wq_put(0, 1, n1.sq_entry(SQ_OP_SEND, 'h20000, 0, 4096, 0));
+    end
+    n0.wq_db(0, 1);
+    n1.wq_db(0, 1);
+    #30us;
+    for (int j = 0; j < 30; j++) begin
+        n0.wq_put(1, 1, n0.rq_entry('h80000, 4096));
+        n1.wq_put(1, 1, n1.rq_entry('h80000, 4096));
+    end
+    n0.wq_db(1, 1);
+    n1.wq_db(1, 1);
+    repeat (30) begin
+        expect_recv(1, 4096, 1'b0, 500);
+        n0.poll_cq(e, ok, 500);
+        if (!ok || !e.recv || e.error || e.len != 4096) fail("nothing received on the other side");
+    end
+    $display("%-4s SENDs in both directions, buffers later", errors == e0 ? "ok" : "FAIL");
+
+    // new QP setup with a queue of receive buffers
+    e0 = errors;
+    #20us;
+    for (int j = 0; j < 20; j++) n1.wq_put(1, 1, n1.rq_entry('hF0000, 16));
+    n1.wq_db(1, 1);
+    #3us;
+    n1.wq_stop(1, 1);
+    n0.wq_stop(0, 1);
+    n0.setup_qp(1, IP1, 24'h500000, 24'h600000);
+    n1.setup_qp(1, IP0, 24'h600000, 24'h500000);
+    n1.wq_setup(1, 1, 'h5000, 5);
+    n0.wq_setup(0, 1, 'h4000, 5);
+    repeat (300) @(posedge clk);
+    send("SEND after a new QP setup", 1, 5000);
+    // reset
+    #10us;
+    rst <= 1'b1;
+    repeat (50) @(posedge clk);
+    rst <= 1'b0;
+    repeat (3000) @(posedge clk);
+    check_wq("after a reset", 1, 1, 1, 0, 0, 0);
+    check_wq("after a reset", 0, 0, 1, 0, 0, 0);
+    n0.wq_log2 = '{default: 0};
+    n1.wq_log2 = '{default: 0};
+    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
+    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    n0.setup_qp(1, IP1, 24'h100000, 24'h200000);
+    n1.setup_qp(1, IP0, 24'h200000, 24'h100000);
+    repeat (300) @(posedge clk);
+    send("SEND after a reset", 1, 5000);
+    n1.wq_setup(1, 1, 'h5000, 4);
+    n0.wq_setup(0, 1, 'h4000, 4);
+    send("SEND after a reset, from host memory", 1, 5000);
     end
 
     if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");
