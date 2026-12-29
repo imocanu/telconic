@@ -42,6 +42,12 @@ telconic_dma_ram_if #(.SEGS(SEGS), .SEG_ADDR_W(SEG_AW), .SEG_DATA_W(SEG_B*8)) ra
 net_cfg_t net_cfg;
 neigh_t   neigh[8];
 wire      cq_irq;
+wire [4:0] host_irq_num;
+wire       host_irq_valid;
+// interrupts of the completion queues in host memory, by number
+int        irqs[32] = '{default: 0};
+
+always @(posedge clk) if (!rst && host_irq_valid) irqs[host_irq_num]++;
 
 telconic_rdma
 dut (
@@ -64,7 +70,10 @@ dut (
     .stat_rx_roce_bad_frame(1'b0),
     .stat_tx_roce_pkt(1'b0),
     .stat_tx_neigh_miss(1'b0),
-    .cq_irq(cq_irq)
+    .cq_irq(cq_irq),
+    .host_irq_num(host_irq_num),
+    .host_irq_valid(host_irq_valid),
+    .host_irq_ready(1'b1)
 );
 
 function automatic bit in_mem(input longint unsigned a, input int len);
@@ -293,7 +302,71 @@ task automatic post_recv(input logic [15:0] qpn, input longint unsigned addr, in
     wr(16'h0250, 0);
 endtask
 
+// Completion queues in host memory
+longint unsigned hcq_base[16];
+int hcq_log2[16];
+int hcq_cons[16];
+// poll_cq reads this queue; 0: the registers
+int poll_n = 0;
+
+task automatic cq_setup(input int n, input longint unsigned base, input int log2, input int irq = 0);
+    logic [15:0] b;
+    b = 16'h0C00 + 16'(32*n);
+    for (int k = 0; k < (16 << log2); k++) mem[base+k] = 8'h00;
+    hcq_base[n] = base;
+    hcq_log2[n] = log2;
+    hcq_cons[n] = 0;
+    wr(b + 0, base[31:0]);
+    wr(b + 4, base[63:32]);
+    wr(b + 8, {1'b1, 18'd0, 5'(irq), 4'd0, 4'(log2)});
+endtask
+
+// queue for the requests of a QP, and for its received messages
+task automatic cq_map(input int qpn, input int n_send, input int n_recv);
+    wr(16'h0310, {16'd0, 4'(n_recv), 4'(n_send), 8'(qpn)});
+endtask
+
+// tell the card what was read; arm: one interrupt when there is more
+task automatic cq_db(input int n, input bit arm = 1'b0);
+    wr(16'h0C0C + 16'(32*n), {arm, 15'd0, 16'(hcq_cons[n])});
+endtask
+
+function automatic logic [31:0] mem32(input longint unsigned a);
+    return {mem[a+3], mem[a+2], mem[a+1], mem[a]};
+endfunction
+
+// next entry, from memory only. The consumer index is not reported here.
+task automatic poll_host(input int n, output cqe_t e, output bit ok, input int timeout_us = 50);
+    longint unsigned a;
+    logic [31:0] w;
+    bit phase;
+    realtime t0;
+    t0 = $realtime;
+    ok = 1'b0;
+    e = '0;
+    a = hcq_base[n] + 16*(hcq_cons[n] % (1 << hcq_log2[n]));
+    phase = !hcq_cons[n][hcq_log2[n]];
+    while (!ok && $realtime - t0 < timeout_us * 1us) begin
+        w = mem32(a + 12);
+        if (w[31] == phase) begin
+            if (w[30:0] != 31'(16'(hcq_cons[n]))) $display("ERROR node %0d: queue %0d entry %h, expected number %0d", ID, n, w, hcq_cons[n]);
+            e = cqe_t'({mem32(a + 8), mem32(a + 4), mem32(a)});
+            ok = w[30:0] == 31'(16'(hcq_cons[n]));
+            hcq_cons[n]++;
+            break;
+        end
+        @(posedge clk);
+    end
+endtask
+
 task automatic poll_cq(output cqe_t e, output bit ok, input int timeout_us = 50);
+    if (poll_n != 0) begin
+        poll_host(poll_n, e, ok, timeout_us);
+        if (ok) cq_db(poll_n);
+    end else poll_regs(e, ok, timeout_us);
+endtask
+
+task automatic poll_regs(output cqe_t e, output bit ok, input int timeout_us = 50);
     logic [31:0] d;
     realtime t0;
     t0 = $realtime;

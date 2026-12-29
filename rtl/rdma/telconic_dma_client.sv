@@ -30,6 +30,11 @@
  * counts them (fence in the job).
  * telconic_cq_fence does the same for completions.
  *
+ * Completion queue entries (16 bytes, telconic_cq_host) have a path of their own. They
+ * use the upper half of the write staging RAM, one row each, and share the PCIe DMA
+ * write port. A completion comes here only when its data is in host memory, so the
+ * two need no order between them.
+ *
  * Addresses are DMA (bus) addresses; software must use pinned, physically
  * contiguous buffers.
  */
@@ -40,6 +45,8 @@
 
 module telconic_dma_client #(
     parameter int CHUNK_BYTES = telconic_pkg::CHUNK_BYTES,
+    // completion queue entries in flight (power of 2)
+    parameter int CQ_SLOTS = 8,
     // chunks in flight (powers of 2); RD_SLOTS each for SQ payload and READ responses
     parameter int RD_SLOTS = 8,
     parameter int WR_SLOTS = 8,
@@ -80,6 +87,15 @@ module telconic_dma_client #(
     telconic_axis_if.snk                s_axis_wr,
 
     /*
+     * Completion queue entries; cqe_done: one more is written, in the same order
+     */
+    input  wire logic [63:0]        s_cqe_addr,
+    input  wire logic [127:0]       s_cqe_data,
+    input  wire logic               s_cqe_valid,
+    output wire logic               s_cqe_ready,
+    output wire logic               cqe_done,
+
+    /*
      * Write jobs finished (written to host memory or discarded) so far; the count
      * wraps
      */
@@ -102,6 +118,11 @@ localparam int HOST_LEN_W = dma_rd_desc_req.LEN_W;
 localparam int CL_CHUNK = $clog2(CHUNK_BYTES);
 localparam int RD_AW = $clog2(RD_SLOTS);
 localparam int WR_AW = $clog2(WR_SLOTS);
+localparam int CQ_AW = $clog2(CQ_SLOTS);
+localparam int ROW_BYTES = dma_ram_rd.SEGS*dma_ram_rd.SEG_BE_W;
+localparam int SEG_ADDR_W = dma_ram_rd.SEG_ADDR_W;
+localparam int SEG_BE_W = dma_ram_rd.SEG_BE_W;
+localparam int CQ_RAM_BASE = WR_SLOTS*CHUNK_BYTES;
 
 if (CHUNK_BYTES >= 2**LOCAL_LEN_W || 2**CL_CHUNK != CHUNK_BYTES)
     $fatal(0, "Error: CHUNK_BYTES must be a power of 2 and fit the length field (instance %m)");
@@ -110,11 +131,15 @@ if (RD_SLOTS < 2 || 2**RD_AW != RD_SLOTS || WR_SLOTS < 2 || 2**WR_AW != WR_SLOTS
     $fatal(0, "Error: RD_SLOTS and WR_SLOTS must be powers of 2 (instance %m)");
 
 if (RD_AW+1+CL_CHUNK > RAM_ADDR_W || RD_AW+1+CL_CHUNK > dma_rd_desc_req.DST_ADDR_W
-        || WR_AW+CL_CHUNK > RAM_ADDR_W || WR_AW+CL_CHUNK > dma_wr_desc_req.SRC_ADDR_W)
+        || WR_AW+1+CL_CHUNK > RAM_ADDR_W || WR_AW+1+CL_CHUNK > dma_wr_desc_req.SRC_ADDR_W)
     $fatal(0, "Error: RAM address width not sufficient for the slots (instance %m)");
 
-if (dma_rd_desc_req.TAG_W < RD_AW+1 || dma_wr_desc_req.TAG_W < WR_AW)
+if (dma_rd_desc_req.TAG_W < RD_AW+1 || dma_wr_desc_req.TAG_W < WR_AW+1)
     $fatal(0, "Error: DMA tag width not sufficient for the slots (instance %m)");
+
+if (2**CQ_AW != CQ_SLOTS || CQ_SLOTS > WR_SLOTS || CQ_SLOTS*ROW_BYTES > WR_SLOTS*CHUNK_BYTES
+        || dma_ram_rd.SEG_DATA_W < 128)
+    $fatal(0, "Error: unsupported CQ_SLOTS or RAM width (instance %m)");
 
 if (CNT_W < WR_AW+2)
     $fatal(0, "Error: CNT_W too small (instance %m)");
@@ -429,6 +454,23 @@ logic        wr_trunc_reg = 1'b0;
 
 assign wr_done_cnt = wr_done_cnt_reg;
 
+// completion queue entries: slot ring pointers
+logic [CQ_AW:0]      cqe_start_ptr_reg = '0;    // accepted
+logic [CQ_AW:0]      cqe_stored_ptr_reg = '0;   // in the staging RAM
+logic [CQ_AW:0]      cqe_issue_ptr_reg = '0;    // host write issued
+logic [CQ_AW:0]      cqe_done_ptr_reg = '0;     // host write done, slot free
+logic [CQ_SLOTS-1:0] cqe_slot_done_reg = '0;
+logic [63:0]         cqe_addr_reg[CQ_SLOTS] = '{default: '0};
+logic [127:0]        cqe_data_reg = '0;
+logic                cqe_ram_wr_reg = 1'b0;     // write to the RAM in this cycle
+logic                cqe_done_reg = 1'b0;
+
+wire [CQ_AW-1:0] cqe_stored_idx = cqe_stored_ptr_reg[CQ_AW-1:0];
+wire [CQ_AW-1:0] cqe_issue_idx = cqe_issue_ptr_reg[CQ_AW-1:0];
+
+assign s_cqe_ready = !cqe_ram_wr_reg && (cqe_start_ptr_reg ^ cqe_done_ptr_reg) != {1'b1, {CQ_AW{1'b0}}};
+assign cqe_done = cqe_done_reg;
+
 assign s_wr_job_ready = wr_job_ready_reg;
 assign stat_wr_err = wr_err_reg;
 assign stat_wr_trunc = wr_trunc_reg;
@@ -483,8 +525,16 @@ always_ff @(posedge clk) begin
         wr_stored_cnt_reg <= wr_stored_cnt_reg + 1;
     end
 
+    // completion queue entries go first
+    if (cqe_issue_ptr_reg != cqe_stored_ptr_reg && (!dma_wr_desc_req.req_valid || dma_wr_desc_req.req_ready)) begin
+        dma_wr_desc_req.req_src_addr <= RAM_ADDR_W'(CQ_RAM_BASE + ROW_BYTES*32'(cqe_issue_idx));
+        dma_wr_desc_req.req_dst_addr <= cqe_addr_reg[cqe_issue_idx];
+        dma_wr_desc_req.req_len <= HOST_LEN_W'(16);
+        dma_wr_desc_req.req_tag <= {1'b1, WR_AW'(cqe_issue_idx)};
+        dma_wr_desc_req.req_valid <= 1'b1;
+        cqe_issue_ptr_reg <= cqe_issue_ptr_reg + 1;
     // write to the host in order; a discarded job is not written
-    if (wr_issue_cnt_reg != wr_stored_cnt_reg && (!dma_wr_desc_req.req_valid || dma_wr_desc_req.req_ready)) begin
+    end else if (wr_issue_cnt_reg != wr_stored_cnt_reg && (!dma_wr_desc_req.req_valid || dma_wr_desc_req.req_ready)) begin
         dma_wr_desc_req.req_src_addr <= {wr_issue_idx, {CL_CHUNK{1'b0}}};
         dma_wr_desc_req.req_dst_addr <= wr_slot_addr_reg[wr_issue_idx];
         dma_wr_desc_req.req_len <= HOST_LEN_W'(wr_slot_len_reg[wr_issue_idx]);
@@ -498,7 +548,11 @@ always_ff @(posedge clk) begin
     end
 
     if (dma_wr_desc_sts.sts_valid) begin
-        wr_slot_done_reg[dma_wr_desc_sts.sts_tag[WR_AW-1:0]] <= 1'b1;
+        if (dma_wr_desc_sts.sts_tag[WR_AW]) begin
+            cqe_slot_done_reg[dma_wr_desc_sts.sts_tag[CQ_AW-1:0]] <= 1'b1;
+        end else begin
+            wr_slot_done_reg[dma_wr_desc_sts.sts_tag[WR_AW-1:0]] <= 1'b1;
+        end
         wr_err_reg <= dma_wr_desc_sts.sts_error != 0;
     end
 
@@ -507,12 +561,36 @@ always_ff @(posedge clk) begin
         wr_done_cnt_reg <= wr_done_cnt_reg + 1;
     end
 
+    // completion queue entries
+    cqe_ram_wr_reg <= 1'b0;
+    if (s_cqe_valid && s_cqe_ready) begin
+        cqe_ram_wr_reg <= 1'b1;
+        cqe_data_reg <= s_cqe_data;
+        cqe_addr_reg[cqe_start_ptr_reg[CQ_AW-1:0]] <= s_cqe_addr;
+        cqe_slot_done_reg[cqe_start_ptr_reg[CQ_AW-1:0]] <= 1'b0;
+        cqe_start_ptr_reg <= cqe_start_ptr_reg + 1;
+    end
+    if (cqe_ram_wr_reg) begin
+        cqe_stored_ptr_reg <= cqe_stored_ptr_reg + 1;
+    end
+    cqe_done_reg <= 1'b0;
+    if (cqe_done_ptr_reg != cqe_issue_ptr_reg && cqe_slot_done_reg[cqe_done_ptr_reg[CQ_AW-1:0]]) begin
+        cqe_done_reg <= 1'b1;
+        cqe_done_ptr_reg <= cqe_done_ptr_reg + 1;
+    end
+
     if (rst) begin
         wr_start_cnt_reg <= '0;
         wr_stored_cnt_reg <= '0;
         wr_issue_cnt_reg <= '0;
         wr_done_cnt_reg <= '0;
         wr_slot_done_reg <= '0;
+        cqe_start_ptr_reg <= '0;
+        cqe_stored_ptr_reg <= '0;
+        cqe_issue_ptr_reg <= '0;
+        cqe_done_ptr_reg <= '0;
+        cqe_ram_wr_reg <= 1'b0;
+        cqe_done_reg <= 1'b0;
         wr_job_ready_reg <= 1'b0;
         wr_err_reg <= 1'b0;
         wr_trunc_reg <= 1'b0;
@@ -526,16 +604,42 @@ telconic_dma_ram_if #(
     .SEG_ADDR_W(dma_ram_rd.SEG_ADDR_W),
     .SEG_DATA_W(dma_ram_rd.SEG_DATA_W),
     .SEG_BE_W(dma_ram_rd.SEG_BE_W)
-) wr_ram_local();
+) wr_ram_local(), wr_ram_mux();
+
+// An entry goes in between the data. The RAM is always ready and done one cycle
+// later; wr_ram_local waits for its ready and must not see the done of an entry.
+logic cqe_ram_done_reg = 1'b0;
+
+always_ff @(posedge clk) begin
+    cqe_ram_done_reg <= cqe_ram_wr_reg;
+end
+
+always_comb begin
+    wr_ram_mux.wr_cmd_sel = wr_ram_local.wr_cmd_sel;
+    wr_ram_mux.wr_cmd_addr = wr_ram_local.wr_cmd_addr;
+    wr_ram_mux.wr_cmd_data = wr_ram_local.wr_cmd_data;
+    wr_ram_mux.wr_cmd_be = wr_ram_local.wr_cmd_be;
+    wr_ram_mux.wr_cmd_valid = wr_ram_local.wr_cmd_valid;
+    if (cqe_ram_wr_reg) begin
+        wr_ram_mux.wr_cmd_addr[0] = SEG_ADDR_W'(CQ_RAM_BASE/ROW_BYTES + 32'(cqe_stored_idx));
+        wr_ram_mux.wr_cmd_data[0][127:0] = cqe_data_reg;
+        wr_ram_mux.wr_cmd_be[0] = SEG_BE_W'(16'hFFFF);
+        wr_ram_mux.wr_cmd_valid = '0;
+        wr_ram_mux.wr_cmd_valid[0] = 1'b1;
+    end
+end
+
+assign wr_ram_local.wr_cmd_ready = cqe_ram_wr_reg ? '0 : wr_ram_mux.wr_cmd_ready;
+assign wr_ram_local.wr_done = cqe_ram_done_reg ? '0 : wr_ram_mux.wr_done;
 
 telconic_dma_psdpram #(
-    .SIZE(WR_SLOTS*CHUNK_BYTES),
+    .SIZE(2*WR_SLOTS*CHUNK_BYTES),
     .PIPELINE(2)
 )
 wr_ram_inst (
     .clk(clk),
     .rst(rst),
-    .dma_ram_wr(wr_ram_local),
+    .dma_ram_wr(wr_ram_mux),
     .dma_ram_rd(dma_ram_rd)
 );
 

@@ -67,7 +67,14 @@ module telconic_rdma #(
     /*
      * Interrupt: one-cycle pulse per CQ notification
      */
-    output wire logic                 cq_irq
+    output wire logic                 cq_irq,
+
+    /*
+     * Interrupts of the completion queues in host memory
+     */
+    output wire logic [4:0]           host_irq_num,
+    output wire logic                 host_irq_valid,
+    input  wire logic                 host_irq_ready
 );
 
 import telconic_pkg::*;
@@ -114,6 +121,18 @@ cqe_t     cq;
 logic     cq_valid, cq_ready;
 cqe_t     eng_cq;
 logic     eng_cq_valid, eng_cq_ready;
+cqe_t     fence_cq;
+logic     fence_cq_valid, fence_cq_ready;
+
+logic             cq_cfg_we, cq_map_we;
+logic [CQN_W+2:0] cq_cfg_addr;
+logic [31:0]      cq_cfg_data;
+cq_stat_t         cq_stat[2**CQN_W];
+logic             stat_cq_lost;
+
+logic [63:0]  cqe_addr;
+logic [127:0] cqe_data;
+logic         cqe_valid, cqe_ready, cqe_done;
 
 logic [WR_CNT_W-1:0] wr_req_cnt, wr_done_cnt;
 
@@ -174,6 +193,11 @@ regs_inst (
     .s_cq(cq),
     .s_cq_valid(cq_valid),
     .s_cq_ready(cq_ready),
+    .cq_cfg_we(cq_cfg_we),
+    .cq_cfg_addr(cq_cfg_addr),
+    .cq_map_we(cq_map_we),
+    .cq_cfg_data(cq_cfg_data),
+    .cq_stat(cq_stat),
 
     .cc_stat_sel(cc_stat_sel),
     .cc_stat_rc(cc_stat_rc),
@@ -207,7 +231,8 @@ regs_inst (
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
     .stat_rq_len_err(stat_rq_len_err),
-    .stat_qp_failed(stat_qp_failed)
+    .stat_qp_failed(stat_qp_failed),
+    .stat_cq_lost(stat_cq_lost)
 );
 
 // ---------------------------------------------------------------------------
@@ -378,6 +403,12 @@ dma_client_inst (
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
 
+    .s_cqe_addr(cqe_addr),
+    .s_cqe_data(cqe_data),
+    .s_cqe_valid(cqe_valid),
+    .s_cqe_ready(cqe_ready),
+    .cqe_done(cqe_done),
+
     .wr_done_cnt(wr_done_cnt),
 
     .stat_rd_err(stat_dma_rd_err),
@@ -401,9 +432,35 @@ cq_fence_inst (
     .s_cq(eng_cq),
     .s_cq_valid(eng_cq_valid),
     .s_cq_ready(eng_cq_ready),
+    .m_cq(fence_cq),
+    .m_cq_valid(fence_cq_valid),
+    .m_cq_ready(fence_cq_ready)
+);
+
+telconic_cq_host
+cq_host_inst (
+    .clk(clk),
+    .rst(rst),
+    .cfg_we(cq_cfg_we),
+    .cfg_addr(cq_cfg_addr),
+    .map_we(cq_map_we),
+    .cfg_data(cq_cfg_data),
+    .stat(cq_stat),
+    .s_cq(fence_cq),
+    .s_cq_valid(fence_cq_valid),
+    .s_cq_ready(fence_cq_ready),
     .m_cq(cq),
     .m_cq_valid(cq_valid),
-    .m_cq_ready(cq_ready)
+    .m_cq_ready(cq_ready),
+    .m_wr_addr(cqe_addr),
+    .m_wr_data(cqe_data),
+    .m_wr_valid(cqe_valid),
+    .m_wr_ready(cqe_ready),
+    .wr_done(cqe_done),
+    .irq_num(host_irq_num),
+    .irq_valid(host_irq_valid),
+    .irq_ready(host_irq_ready),
+    .stat_lost(stat_cq_lost)
 );
 
 // ---------------------------------------------------------------------------

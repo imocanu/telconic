@@ -103,6 +103,18 @@ package telconic_pkg;
         logic        last;
     } cqe_t;
 
+    // Completion queues: 2**CQN_W, number 0 is the CQ FIFO, the others are in host
+    // memory (telconic_cq_host)
+    localparam int CQN_W = 4;
+
+    typedef struct packed {
+        logic        overflow;     // an entry was lost
+        logic        armed;
+        logic        busy;         // an entry may still be on its way to host memory
+        logic        enabled;
+        logic [15:0] done;         // entries written to host memory
+    } cq_stat_t;
+
     // Why a request or a received message failed. The RoCE core uses the values
     // 2 to 4 (hls/src/.../retransmitter.hpp).
     localparam logic [7:0] CQE_ST_OK      = 8'd0;

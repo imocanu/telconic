@@ -23,6 +23,7 @@ network ─ DCQCN ─ ICRC check ─ receive queue check ─ RoCE core ─ ICRC 
 | Host memory reads and writes | `rtl/rdma/telconic_dma_client.sv` |
 | Memory region check and translation | `rtl/rdma/telconic_mr_xlate.sv` |
 | Completions wait for their data | `rtl/rdma/telconic_cq_fence.sv` |
+| Completion queues in host memory | `rtl/rdma/telconic_cq_host.sv` |
 | Retransmission buffer | `rtl/rdma/telconic_retrans_mem.sv` |
 | Splits work requests into packets | `rtl/engine/telconic_roce_req_split.sv` |
 | Drops the payload of refused requests | `rtl/engine/telconic_roce_sq_gate.sv` |
@@ -224,6 +225,42 @@ Steps 8 to 10 need room, so the RDMA block was made smaller. No feature changed.
 
 VCU118: estimated margin 0.584 ns, as before.
 
+### Step 8: completion queues in host memory
+
+Before this step all completions went through one queue of 64 entries that software had to
+read through registers.
+
+- There are 15 more queues, 1 to 15, each a ring in host memory with 2 to 32768 entries.
+  Software finds new entries by reading its own memory.
+- Each QP has one queue for its own requests and one for received messages (`CQ_MAP`). The
+  default is queue 0, the one behind the registers, so existing software works as before.
+- Every queue has its own interrupt number. Software arms a queue and gets one interrupt when
+  there is an entry that it has not read. The interrupt comes after the entry is written.
+- A full queue never overwrites an entry that was not read. It loses the completion, sets a
+  flag and takes no more entries until software sets it up again. The other queues continue.
+
+One entry has 16 bytes, little endian:
+
+| Word | Content |
+|---|---|
+| 0 | the same as `CQ_POP` |
+| 1 | bytes received |
+| 2 | immediate data |
+| 3 | bit 31: phase, 1 in the first pass through the ring, 0 in the second, and so on; bits 15:0: number of the entry |
+
+New registers:
+
+| Register | Use |
+|---|---|
+| `0x0310` `CQ_MAP` | the two queues of a QP |
+| `0x0C00` + 32*n `CQ[n]` | address, size, interrupt number, entries read and arm (`DB`), `STATUS` |
+| `CAPS2` bits 23:20 | log2 of the number of queues |
+| Counter 24 | completions lost: queue full or not enabled |
+
+Result on the AS02MC04 after place and route: 96,840 LUTs (60%), 8 more block RAMs (232, 64%),
+timing met with a margin of 0.041 ns.
+VCU118, synthesis only: 8% of the LUTs, estimated margin 0.584 ns.
+
 ## Using it from software
 
 1. Set the local address, the neighbor entry and, if wanted, the memory regions.
@@ -235,6 +272,16 @@ VCU118: estimated margin 0.584 ns, as before.
    and, if its opcode has immediate data, `CQ_IMM`.
 
 Buffers are used in the order they were posted, so software keeps its own list per QP.
+
+To use a completion queue in host memory:
+
+1. Clear the ring. Write its address to `BASE_LO` and `BASE_HI`, then `CTRL`.
+2. Write `CQ_MAP` before the QP is used.
+3. The next entry is new if its phase bit is right. Read word 3 first, then the others.
+4. Write the number of entries read so far to `DB`, before the ring is full. To wait for an
+   interrupt, set the arm bit in the same write. Entries that came in between raise it at
+   once.
+5. Before the memory is freed, write 0 to `CTRL` and wait until `STATUS` is not busy.
 
 To use a QP again after an error:
 
@@ -277,6 +324,10 @@ core. It takes about five minutes. Every packet on the link is checked, includin
 | 30 | the same with lost packets, a late buffer, and packets with wrong lengths |
 | 31 | random mix of all requests on two QPs, also with lost packets |
 | 32 | reset with requests in flight, three times |
+| 33 | the tests of the other parts with queues in host memory, small rings, slow host memory |
+| 34 | interrupts of these queues |
+| 35 | full queue, queue not enabled, errors, reset |
+| 36 | random requests with queues in host memory and lost packets |
 | `s` after the number | the same with random stalls on the link |
 
 `tb/cc/run.sh` tests the transmit pacer on its own: rates, order and content of the packets.
@@ -293,6 +344,8 @@ Nothing has run on a real card yet.
   than 16 of its packets are waiting, requests for other QPs wait behind them until then.
 - If a memory region blocks a WRITE with immediate, the receiver still gets a completion
   without an error. Only counter 17 shows it.
+- All completions pass through one place. If software does not read queue 0 and it is full,
+  the queues in host memory wait too.
 - ACKs wait behind READ data for all QPs, so long READs delay the completion of WRITEs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - The remote key (`r_key`) of incoming requests is not checked. Any connected host can use
@@ -304,8 +357,7 @@ RTL, in the suggested order:
 
 | Step | Why |
 |---|---|
-| 8. Completion queues in host memory, more than one | Faster than reading registers, expected by the driver. |
-| 9. Work queues in host memory with doorbells | Same reason, for the SQ and RQ. |
+| 9. Work queues in host memory with doorbells | Faster than writing registers, expected by the driver. |
 | 10. RNR NAK, IPv6, smaller path MTU, retransmission for more QPs | Works with more networks and other RDMA cards. |
 | 5. Check `r_key` and give memory regions a protection domain | Needed before untrusted hosts can connect. |
 

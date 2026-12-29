@@ -13,6 +13,7 @@
  * lost connections, lost and unusual answers, 23 to 25 and 27 READs mixed with other
  * requests. run.sh runs them all at the same time.
  * 28 to 31 immediate data and requests without data, 32 reset with requests in flight.
+ * 33 to 36 completion queues in host memory.
  * +stall stops the link at random.
  */
 
@@ -490,6 +491,37 @@ task automatic medley(input string name, input int rounds, input int timeout_us 
         end
     end
     $display("%-4s %s, %0d times 14 requests (%0t)", errors == e0 ? "ok" : "FAIL", name, rounds, $realtime);
+endtask
+
+// next entry of queue n of node 0: a finished WRITE
+task automatic expect_host(input string what, input int n, input int qpn, input logic [7:0] status = 0, input int timeout_us = 50);
+    cqe_t e;
+    bit ok;
+    n0.poll_host(n, e, ok, timeout_us);
+    if (!ok) fail({what, ": no entry"});
+    else if (e.recv || e.qpn != qpn || !e.last || e.error != (status != 0) || e.status != status)
+        fail($sformatf("%s: entry %h: qpn %0d status %0d", what, e, e.qpn, e.status));
+endtask
+
+task automatic check_stat(input string what, input int n, input int done, input bit ovf, input bit armed, input bit en = 1'b1);
+    logic [31:0] v;
+    // software can see an entry before the DMA reports it: busy
+    v = '1;
+    while (v[29]) begin
+        n0.rd(16'h0C10 + 16'(32*n), v);
+    end
+    if (v != {ovf, armed, 1'b0, en, 12'd0, 16'(done)}) fail($sformatf("%s: STATUS %h of queue %0d", what, v, n));
+endtask
+
+// all bytes around the ring still have this value
+task automatic ring_guard(input longint unsigned base, input int bytes, input bit check);
+    int bad;
+    bad = 0;
+    for (int k = -256; k < bytes+256; k++) if (k < 0 || k >= bytes) begin
+        if (!check) n0.mem[base+k] = 8'hEE;
+        else if (n0.mem[base+k] != 8'hEE) bad++;
+    end
+    if (bad != 0) fail($sformatf("%0d bytes around the queue changed", bad));
 endtask
 
 initial begin
@@ -1231,6 +1263,177 @@ initial begin
         expect_quiet();
         expect_err_state(0, 0);
     end
+    end
+
+    if (part == 33) begin
+    n0.rd(16'h000C, v);
+    if (v[23:20] != 4) fail("CAPS2: number of completion queues");
+    // the normal tests, with rings of 8 entries that wrap many times
+    ring_guard('h8000, 128, 0);
+    n0.cq_setup(1, 'h8000, 3);
+    n1.cq_setup(2, 'h9000, 3);
+    n1.cq_setup(3, 'hA000, 3);
+    for (int q = 1; q < 3; q++) begin n0.cq_map(q, 1, 1); n1.cq_map(q, 3, 2); end
+    n0.poll_n = 1;
+    n1.poll_n = 2;
+    xfer("WRITE", 0, 1, 5000);
+    xfer("READ", 1, 1, 20000, 13, 7);
+    send("SEND", 1, 9000);
+    imm("", 0, 1, 5000);
+    imm("", 1, 2, 100);
+    no_data("");
+    xfer("WRITE, more packets than the window", 0, 1, 100000);
+    expect_error("unknown request is refused", 5'd5, 64);
+    mixed("READs and WRITEs", 3000, 1000, 3);
+    ring_guard('h8000, 128, 1);
+    // 14 requests before the first entry is read
+    n0.cq_setup(1, 'h8000, 4);
+    n1.cq_setup(2, 'h9000, 4);
+    medley("all kinds of requests on two QPs", 3);
+    n0.rd(16'h0300, v);
+    if (v != 0) fail("entry in the register queue");
+    n1.rd(16'h0300, v);
+    if (v != 0) fail("entry in the register queue");
+    // an entry comes after its data, also when the host memory is slow
+    n1.wr_delay = 400;
+    n0.wr_delay = 400;
+    for (int j = 0; j < 4; j++) begin
+        send("SEND, slow host memory", 1, 100 + j*4000, 0, 0, 200);
+        xfer("READ, slow host memory", 1, 1, 100 + j*4000, 0, 0, 200);
+    end
+    n0.counter(24, c); n1.counter(24, c2);
+    if (c + c2 != 0) fail("entries lost");
+    n0.counter(9, c); n0.counter(10, c2);
+    if (c + c2 != 0) fail("DMA error");
+    end
+
+    if (part == 34) begin
+    // interrupts
+    e0 = errors;
+    n0.cq_setup(1, 'h8000, 4, 7);
+    n0.cq_setup(15, 'h9000, 4, 30);
+    n0.cq_map(1, 1, 1);
+    n0.cq_map(2, 15, 15);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+    expect_host("not armed", 1, 1);
+    #2us;
+    if (n0.irqs.sum() != 0) fail("interrupt of a queue that is not armed");
+    check_stat("one entry", 1, 1, 0, 0);
+    // armed, nothing new; then several entries: one interrupt
+    n0.cq_db(1, 1);
+    #2us;
+    if (n0.irqs.sum() != 0) fail("interrupt without an entry");
+    check_stat("armed", 1, 1, 0, 1);
+    for (int j = 0; j < 5; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+    wait (n0.irqs[7] != 0);
+    // the entry is in host memory at that time
+    if (!(n0.mem32('h8000 + 16 + 12) >> 31)) fail("interrupt before the entry");
+    for (int j = 0; j < 5; j++) expect_host("armed", 1, 1);
+    #2us;
+    if (n0.irqs[7] != 1 || n0.irqs.sum() != 1) fail($sformatf("%0d interrupts, expected 1", n0.irqs[7]));
+    // entries that came before the queue was armed
+    n0.hcq_cons[1] = 4;
+    n0.cq_db(1, 1);
+    #2us;
+    if (n0.irqs[7] != 2) fail("no interrupt for entries that were not read");
+    n0.hcq_cons[1] = 6;
+    // both queues at the same time, each with its own number
+    n0.cq_db(1, 1);
+    n0.cq_db(15, 1);
+    for (int j = 0; j < 4; j++) n0.post(SQ_OP_WRITE, 16'(1 + j%2), 'h20000, 'h80000, 64);
+    for (int j = 0; j < 2; j++) begin expect_host("queue 1", 1, 1); expect_host("queue 15", 15, 2); end
+    #2us;
+    if (n0.irqs[7] != 3 || n0.irqs[30] != 1 || n0.irqs.sum() != 4) fail("interrupts of two queues");
+    check_stat("queue 15", 15, 2, 0, 0);
+    $display("%-4s interrupts", errors == e0 ? "ok" : "FAIL");
+    end
+
+    if (part == 35) begin
+    // full queue: 4 entries fit
+    e0 = errors;
+    n0.wr(16'h0058, {16'd20, 12'd20, 4'd2});
+    ring_guard('h8000, 64, 0);
+    n0.cq_setup(1, 'h8000, 2, 7);
+    n0.cq_setup(2, 'h9000, 4, 8);
+    n0.cq_map(1, 1, 1);
+    n0.cq_map(2, 2, 2);
+    for (int j = 0; j < 7; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+    for (int j = 0; j < 7; j++) n0.post(SQ_OP_WRITE, 2, 'h20000, 'h80000, 64);
+    for (int j = 0; j < 7; j++) expect_host("other queue", 2, 2);
+    check_stat("full queue", 1, 4, 1, 0);
+    n0.counter(24, c);
+    if (c != 3) fail($sformatf("%0d entries lost, expected 3", c));
+    for (int j = 0; j < 4; j++) expect_host("full queue", 1, 1);
+    // reading does not help: an entry is missing
+    n0.cq_db(1);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+    #5us;
+    check_stat("after an overflow", 1, 4, 1, 0);
+    // not enabled
+    n0.wr(16'h0C28, 0);
+    check_stat("stopped", 1, 0, 0, 0, 0);
+    n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+    #5us;
+    check_stat("not enabled", 1, 0, 1, 0, 0);
+    n0.counter(24, c);
+    if (c != 5) fail($sformatf("%0d entries lost, expected 5", c));
+    ring_guard('h8000, 64, 1);
+    $display("%-4s full queue", errors == e0 ? "ok" : "FAIL");
+    // set up again; exactly full is no overflow
+    e0 = errors;
+    n0.cq_setup(1, 'h8000, 2, 7);
+    for (int k = 0; k < 20; k++) begin
+        for (int j = 0; j < 4; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 64);
+        for (int j = 0; j < 4; j++) expect_host("set up again", 1, 1);
+        n0.cq_db(1);
+    end
+    check_stat("set up again", 1, 80, 0, 0);
+    ring_guard('h8000, 64, 1);
+    $display("%-4s queue set up again, always full", errors == e0 ? "ok" : "FAIL");
+    // errors arrive in the same queue
+    e0 = errors;
+    dead_qp[0] = 1;
+    for (int j = 0; j < 4; j++) n0.post(SQ_OP_WRITE, 1, 'h20000, 'h80000, 5000);
+    expect_host("dead connection", 1, 1, CQE_ST_RETRY, 500);
+    for (int j = 0; j < 3; j++) expect_host("dead connection", 1, 1, CQE_ST_FLUSH, 500);
+    dead_qp[0] = 0;
+    $display("%-4s errors", errors == e0 ? "ok" : "FAIL");
+    // a reset puts every QP back to the register queue
+    e0 = errors;
+    #15us;
+    rst <= 1'b1;
+    repeat (50) @(posedge clk);
+    rst <= 1'b0;
+    repeat (3000) @(posedge clk);
+    n0.wr(16'h0010, 1); n0.wr(16'h0014, IP0);
+    n1.wr(16'h0010, 1); n1.wr(16'h0014, IP1);
+    n0.setup_qp(1, IP1, 24'h100000, 24'h200000);
+    n1.setup_qp(1, IP0, 24'h200000, 24'h100000);
+    repeat (300) @(posedge clk);
+    check_stat("after a reset", 1, 0, 0, 0, 0);
+    xfer("WRITE after a reset", 0, 1, 5000);
+    end
+
+    if (part == 36) begin
+    // lost packets, retransmission and random requests with queues in host memory
+    n0.wr(16'h0058, {16'd40, 12'd40, 4'd7});
+    n0.cq_setup(4, 'h8000, 6);
+    n1.cq_setup(5, 'h9000, 6);
+    for (int q = 1; q < 3; q++) begin n0.cq_map(q, 4, 4); n1.cq_map(q, 5, 5); end
+    n0.poll_n = 4;
+    n1.poll_n = 5;
+    n0.wr_delay = 60;
+    n1.wr_delay = 60;
+    medley("random requests", 4, 300);
+    for (int j = 0; j < 3; j++) begin
+        p0 = pkts[0]; drop_at[0] = p0 + $urandom_range(12);
+        p0 = pkts[1]; drop_at[1] = p0 + $urandom_range(12);
+        medley("random requests, two packets lost", 1, 3000);
+    end
+    p0 = pkts[1]; drop_at[1] = p0 + 2;
+    mixed("READ data lost", 20000, 9000, 3);
+    n0.counter(24, c); n1.counter(24, c2);
+    if (c + c2 != 0) fail("entries lost");
     end
 
     if (n0.bad_access + n1.bad_access != 0) fail("DMA outside of the memory");
