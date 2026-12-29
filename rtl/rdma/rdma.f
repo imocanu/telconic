@@ -2,5 +2,7 @@ telconic_rdma.sv
 telconic_rdma_regs.sv
 telconic_dma_client.sv
 telconic_cq_fence.sv
+telconic_cq_host.sv
+telconic_wq_host.sv
 telconic_mr_xlate.sv
 telconic_retrans_mem.sv

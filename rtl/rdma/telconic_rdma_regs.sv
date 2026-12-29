@@ -12,7 +12,9 @@
  *                             retransmission buffer
  *   0x000C  CAPS2         RO  [7:0] memory region entries, [8] CQ interrupt, [9] PFC,
  *                             [10] receive queues, [15:12] log2(QPs with a receive
- *                             queue), [19:16] log2(buffers per queue)
+ *                             queue), [19:16] log2(buffers per queue),
+ *                             [23:20] log2(completion queues), [27:24] log2(QPs with
+ *                             work queues in host memory)
  *   0x0010  CTRL          RW  [0] RoCEv2 over IPv4 enable, [1] RoCEv2 over IPv6 enable
  *   0x0014  LOCAL_IP      RW  a.b.c.d as 0xaabbccdd
  *   0x0018  LOCAL_MAC_LO  RW  MAC bits [31:0]
@@ -68,11 +70,39 @@
  *   0x0308  CQ_LEN        RO  bytes received, of the entry popped last
  *   0x030C  CQ_IMM        RO  immediate data, of the entry popped last
  *
+ *   0x0310  CQ_MAP        WO  completion queues of a QP: [7:0] QP, [11:8] queue for its own
+ *                             requests, [15:12] for received messages. 0 (default) is
+ *                             the queue read with CQ_POP, 1 to 15 are in host memory.
+ *
  *   0x0400 + 32*n  NEIGH[n]: +0x00..+0x0C IP words 0..3 (IPv4 in word 0),
  *                  +0x10 MAC_LO, +0x14 [15:0] MAC_HI, [30] IPv6, [31] valid
  *
  *   0x0A00 + 32*n  MR[n]: +0x00 VA_LO, +0x04 VA_HI, +0x08 LEN_LO, +0x0C LEN_HI,
  *                  +0x10 DMA_LO, +0x14 DMA_HI, +0x18 [0] valid, [1] write, [2] read
+ *
+ *   0x0C00 + 32*n  CQ[n], n = 1 to 15, queue in host memory; entries in telconic_cq_host.sv
+ *           +0x00 BASE_LO, +0x04 BASE_HI  WO  DMA address, a multiple of 16
+ *           +0x08 CTRL   WO  [3:0] log2(entries), 1 to 15, [12:8] interrupt number,
+ *                            [31] enable. A write empties the queue and clears its flags.
+ *                            Write 0 and wait for busy = 0 before the memory is freed
+ *                            or the queue is set up again.
+ *           +0x0C DB     WO  [15:0] entries read so far, [31] arm: one interrupt as soon
+ *                            as there are more
+ *           +0x10 STATUS RO  [15:0] entries written so far, [28] enabled, [29] busy,
+ *                            [30] armed, [31] overflow: an entry was lost, no more
+ *                            follow until CTRL is written
+ *
+ *   0x1000 + 32*n  SQ_RING[n], 0x1200 + 32*n  RQ_RING[n], n = 0 to 15: requests and
+ *                  receive buffers of QP n in host memory; entries in telconic_wq_host.sv
+ *           +0x00 BASE_LO, +0x04 BASE_HI  WO  DMA address, a multiple of 64
+ *           +0x08 CTRL   WO  [3:0] log2(entries), 1 to 15, [31] enable. A write empties
+ *                            the queue and clears its error. Write 0 and wait for
+ *                            busy = 0 before the memory is freed, the queue is set up
+ *                            again or the QP context is written.
+ *           +0x0C DB     WO  [15:0] entries written so far
+ *           +0x10 STATUS RO  [15:0] entries handed to the engine so far: these can be
+ *                            overwritten, [29] enabled, [30] busy, [31] error: a read
+ *                            failed or DB was more than a full ring ahead
  *
  *   0x0600  CC_CTRL       RW  [0] notification point (send CNPs), [1] reaction point (DCQCN)
  *   0x0604  CC_LINE_RATE  RW  Mbit/s
@@ -104,6 +134,8 @@
  *     21 packets dropped, request not supported by the engine
  *     22 received messages longer than their buffer
  *     23 QPs that failed (not those stopped by software)
+ *     24 completions lost, queue in host memory full or not enabled
+ *     25 work queues in host memory stopped by an error
  */
 
 `resetall
@@ -162,6 +194,24 @@ module telconic_rdma_regs #(
     output wire logic                 s_cq_ready,
 
     /*
+     * Completion queues in host memory (telconic_cq_host)
+     */
+    output wire logic                                 cq_cfg_we,
+    output wire logic [telconic_pkg::CQN_W+2:0]       cq_cfg_addr,
+    output wire logic                                 cq_map_we,
+    output wire logic [31:0]                          cq_cfg_data,
+    input  telconic_pkg::cq_stat_t                    cq_stat[2**telconic_pkg::CQN_W],
+
+    /*
+     * Work queues in host memory (telconic_wq_host), [0] SQ, [1] RQ
+     */
+    output wire logic [1:0]                           wq_cfg_we,
+    output wire logic [telconic_pkg::WQ_QP_W+2:0]     wq_cfg_addr,
+    output wire logic [31:0]                          wq_cfg_data,
+    input  telconic_pkg::wq_stat_t                    sq_stat[2**telconic_pkg::WQ_QP_W],
+    input  telconic_pkg::wq_stat_t                    rq_stat[2**telconic_pkg::WQ_QP_W],
+
+    /*
      * Congestion control status
      */
     output wire logic [CC_W-1:0]                  cc_stat_sel,
@@ -199,7 +249,9 @@ module telconic_rdma_regs #(
     input  wire logic                 stat_rq_no_buf,
     input  wire logic                 stat_rx_unsupported,
     input  wire logic                 stat_rq_len_err,
-    input  wire logic                 stat_qp_failed
+    input  wire logic                 stat_qp_failed,
+    input  wire logic                 stat_cq_lost,
+    input  wire logic [1:0]           stat_wq_err
 );
 
 import telconic_pkg::*;
@@ -347,7 +399,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 24;
+localparam int CNT_N = 26;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -374,6 +426,8 @@ always_comb begin
     ev_inc[21] = stat_rx_unsupported;
     ev_inc[22] = stat_rq_len_err;
     ev_inc[23] = stat_qp_failed;
+    ev_inc[24] = stat_cq_lost;
+    ev_inc[25] = |stat_wq_err;
 end
 
 always_ff @(posedge clk) begin
@@ -427,6 +481,27 @@ logic        wr_en_reg = 1'b0;
 logic [15:0] waddr = '0;
 logic [31:0] wdata = '0;
 
+localparam logic [15:0] CQ_BASE = 16'h0C00;
+
+logic cq_cfg_we_reg = 1'b0;
+logic cq_map_we_reg = 1'b0;
+logic [CQN_W+2:0] cq_cfg_addr_reg = '0;
+logic [31:0] cq_cfg_data_reg = '0;
+
+assign cq_cfg_we = cq_cfg_we_reg;
+assign cq_map_we = cq_map_we_reg;
+assign cq_cfg_addr = cq_cfg_addr_reg;
+assign cq_cfg_data = cq_cfg_data_reg;
+
+localparam logic [15:0] WQ_BASE = 16'h1000;
+
+logic [1:0] wq_cfg_we_reg = '0;
+logic [WQ_QP_W+2:0] wq_cfg_addr_reg = '0;
+
+assign wq_cfg_we = wq_cfg_we_reg;
+assign wq_cfg_addr = wq_cfg_addr_reg;
+assign wq_cfg_data = cq_cfg_data_reg;
+
 wire [31:0] caps = {16'(RT_QPS), 4'(CC_W), 1'b1, 1'b1, 1'b1, engine_present, 8'(NEIGH_N)};
 
 always_ff @(posedge clk) begin
@@ -467,6 +542,14 @@ always_ff @(posedge clk) begin
         waddr <= {s_axil_wr.awaddr[15:2], 2'b00};
         wdata <= s_axil_wr.wdata;
     end
+
+    cq_cfg_we_reg <= wr_en_reg && waddr[15:CQN_W+5] == CQ_BASE[15:CQN_W+5];
+    cq_map_we_reg <= wr_en_reg && waddr == 16'h0310;
+    cq_cfg_addr_reg <= waddr[2 +: CQN_W+3];
+    cq_cfg_data_reg <= wdata;
+    wq_cfg_we_reg[0] <= wr_en_reg && waddr[15:WQ_QP_W+5] == WQ_BASE[15:WQ_QP_W+5];
+    wq_cfg_we_reg[1] <= wr_en_reg && waddr[15:WQ_QP_W+5] == WQ_BASE[15:WQ_QP_W+5] + 1;
+    wq_cfg_addr_reg <= waddr[2 +: WQ_QP_W+3];
 
     if (wr_en_reg) begin
         case (waddr)
@@ -584,7 +667,7 @@ always_ff @(posedge clk) begin
             16'h0000: s_axil_rdata_reg <= 32'h54434E01;
             16'h0004: s_axil_rdata_reg <= 32'h00020000;
             16'h0008: s_axil_rdata_reg <= caps;
-            16'h000C: s_axil_rdata_reg <= {12'd0, 4'(RQ_DEPTH_W), 4'(RQ_QP_W), 1'b0, engine_present, 1'b1, 1'b1, 8'(N_MR)};
+            16'h000C: s_axil_rdata_reg <= {4'd0, 4'(WQ_QP_W), 4'(CQN_W), 4'(RQ_DEPTH_W), 4'(RQ_QP_W), 1'b0, engine_present, 1'b1, 1'b1, 8'(N_MR)};
             16'h0050: s_axil_rdata_reg <= {28'd0, net_cfg_reg.pfc_prio, net_cfg_reg.pfc_en};
             16'h0054: s_axil_rdata_reg <= {net_cfg_reg.pfc_xon, net_cfg_reg.pfc_xoff};
             16'h0048: s_axil_rdata_reg <= {31'd0, mr_enforce_reg};
@@ -664,6 +747,20 @@ always_ff @(posedge clk) begin
         for (int i = 0; i < 2**CORE_QP_W/32; i++) begin
             if (raddr == 16'h0080 + 16'(4*i)) s_axil_rdata_reg <= qp_err[i*32 +: 32];
         end
+        for (int n = 1; n < 2**CQN_W; n++) begin
+            if (raddr == CQ_BASE + 16'(32*n + 16)) begin
+                s_axil_rdata_reg <= {cq_stat[n].overflow, cq_stat[n].armed, cq_stat[n].busy, cq_stat[n].enabled,
+                                     12'd0, cq_stat[n].done};
+            end
+        end
+        for (int n = 0; n < 2**WQ_QP_W; n++) begin
+            if (raddr == WQ_BASE + 16'(32*n + 16)) begin
+                s_axil_rdata_reg <= {sq_stat[n].error, sq_stat[n].busy, sq_stat[n].enabled, 13'd0, sq_stat[n].done};
+            end
+            if (raddr == WQ_BASE + 16'(32*(2**WQ_QP_W + n) + 16)) begin
+                s_axil_rdata_reg <= {rq_stat[n].error, rq_stat[n].busy, rq_stat[n].enabled, 13'd0, rq_stat[n].done};
+            end
+        end
         for (int k = 0; k < CNT_N; k++) begin
             if (raddr == 16'h0800 + 16'(4*k)) s_axil_rdata_reg <= counter(k);
         end
@@ -684,6 +781,9 @@ always_ff @(posedge clk) begin
         rq_push_reg <= 1'b0;
         rq_refused_reg <= 1'b0;
         cq_pop_reg <= 1'b0;
+        cq_cfg_we_reg <= 1'b0;
+        cq_map_we_reg <= 1'b0;
+        wq_cfg_we_reg <= '0;
         cc_sel_reg <= '0;
 
         net_cfg_reg <= '0;

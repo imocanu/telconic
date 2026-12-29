@@ -383,7 +383,7 @@ telconic_axis_if #(
     .DATA_W(IRQN_W),
     .KEEP_EN(0),
     .KEEP_W(1)
-) core_axis_irq(), irq_in[2]();
+) core_axis_irq(), irq_in[3]();
 
 logic rdma_cq_irq;
 logic rdma_irq_pending_reg = 1'b0;
@@ -415,8 +415,21 @@ assign irq_in[1].tuser  = '0;
 assign irq_in[1].tlast  = 1'b1;
 assign irq_in[1].tvalid = rdma_irq_pending_reg;
 
+// completion queues in host memory: software chooses the number
+wire [4:0] rdma_host_irq_num;
+wire       rdma_host_irq_valid;
+
+assign irq_in[2].tdata  = IRQN_W'(rdma_host_irq_num);
+assign irq_in[2].tkeep  = '1;
+assign irq_in[2].tstrb  = '1;
+assign irq_in[2].tid    = '0;
+assign irq_in[2].tdest  = '0;
+assign irq_in[2].tuser  = '0;
+assign irq_in[2].tlast  = 1'b1;
+assign irq_in[2].tvalid = rdma_host_irq_valid;
+
 telconic_axis_arb_mux #(
-    .S_COUNT(2),
+    .S_COUNT(3),
     .UPDATE_TID(1'b0),
     .ARB_ROUND_ROBIN(1'b1),
     .ARB_LSB_HIGH_PRIO(1'b1)
@@ -570,7 +583,10 @@ rdma_inst (
     .stat_tx_roce_pkt(stat_tx_roce_pkt),
     .stat_tx_neigh_miss(stat_tx_neigh_miss),
 
-    .cq_irq(rdma_cq_irq)
+    .cq_irq(rdma_cq_irq),
+    .host_irq_num(rdma_host_irq_num),
+    .host_irq_valid(rdma_host_irq_valid),
+    .host_irq_ready(irq_in[2].tready)
 );
 
 endmodule

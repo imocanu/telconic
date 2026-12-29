@@ -75,6 +75,20 @@ package telconic_pkg;
         logic [31:0] len;          // bytes
     } rq_wqe_t;
 
+    // Work queues in host memory (telconic_wq_host): one SQ and one RQ for each of the
+    // QPs 0 to 2**WQ_QP_W-1, entries per read, reads in flight 2**WQ_SLOT_W
+    localparam int WQ_QP_W = RQ_QP_W;
+    localparam int WQ_BURST = 4;
+    localparam int WQ_SLOT_W = 2;
+    localparam int WQ_SLOT_BYTES = 128;
+
+    typedef struct packed {
+        logic        error;        // stopped: read failed or wrong doorbell
+        logic        busy;         // entries may still be read or handed on
+        logic        enabled;
+        logic [15:0] done;         // entries handed to the engine
+    } wq_stat_t;
+
     // Counts the host writes of the engine
     localparam int WR_CNT_W = 22;
 
@@ -102,6 +116,18 @@ package telconic_pkg;
         logic [7:0]  status;       // with error: CQE_ST_*
         logic        last;
     } cqe_t;
+
+    // Completion queues: 2**CQN_W, number 0 is the CQ FIFO, the others are in host
+    // memory (telconic_cq_host)
+    localparam int CQN_W = 4;
+
+    typedef struct packed {
+        logic        overflow;     // an entry was lost
+        logic        armed;
+        logic        busy;         // an entry may still be on its way to host memory
+        logic        enabled;
+        logic [15:0] done;         // entries written to host memory
+    } cq_stat_t;
 
     // Why a request or a received message failed. The RoCE core uses the values
     // 2 to 4 (hls/src/.../retransmitter.hpp).

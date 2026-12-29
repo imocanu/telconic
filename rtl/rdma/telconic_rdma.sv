@@ -4,6 +4,7 @@
  *
  *   registers -> QP ctx / QP conn / SQ -> RoCE engine -> CQ -> registers
  *   registers -> receive buffers (RQ) -> RoCE engine
+ *   telconic_wq_host: SQ and RQ entries from rings in host memory, next to the registers
  *   SQ WRITE/SEND -> payload fetch job -+
  *   engine READ-response request -------+-> DMA client read path -> engine
  *   engine incoming payload ---------------> DMA client write path -> host
@@ -67,7 +68,14 @@ module telconic_rdma #(
     /*
      * Interrupt: one-cycle pulse per CQ notification
      */
-    output wire logic                 cq_irq
+    output wire logic                 cq_irq,
+
+    /*
+     * Interrupts of the completion queues in host memory
+     */
+    output wire logic [4:0]           host_irq_num,
+    output wire logic                 host_irq_valid,
+    input  wire logic                 host_irq_ready
 );
 
 import telconic_pkg::*;
@@ -110,10 +118,47 @@ sq_wqe_t  sq;
 logic     sq_valid, sq_ready;
 rq_wqe_t  rq;
 logic     rq_valid, rq_ready;
+// from the registers
+sq_wqe_t  reg_sq;
+logic     reg_sq_valid, reg_sq_ready;
+rq_wqe_t  reg_rq;
+logic     reg_rq_valid, reg_rq_ready;
+
+// work queues in host memory: [0] SQ, [1] RQ
+localparam int WQ_N = 2**WQ_QP_W;
+
+logic [1:0]           wq_cfg_we;
+logic [WQ_QP_W+2:0]   wq_cfg_addr;
+logic [31:0]          wq_cfg_data;
+wq_stat_t             wq_stat[2][WQ_N];
+logic [1:0]           stat_wq_err;
+logic [WQ_N-1:0]      rq_room;
+
+wire [63:0]           wq_rd_addr[2];
+wire [7:0]            wq_rd_len[2];
+wire [WQ_SLOT_W-1:0]  wq_rd_slot[2];
+wire [1:0]            wq_rd_valid, wq_rd_ready;
+wire [1:0]            wq_sts_valid;
+wire [WQ_SLOT_W-1:0]  wq_sts_slot;
+wire                  wq_sts_error;
+wire [WQ_SLOT_W-1:0]  wq_ram_slot[2];
+wire [WQ_SLOT_BYTES*8-1:0] wq_ram_data[2];
 cqe_t     cq;
 logic     cq_valid, cq_ready;
 cqe_t     eng_cq;
 logic     eng_cq_valid, eng_cq_ready;
+cqe_t     fence_cq;
+logic     fence_cq_valid, fence_cq_ready;
+
+logic             cq_cfg_we, cq_map_we;
+logic [CQN_W+2:0] cq_cfg_addr;
+logic [31:0]      cq_cfg_data;
+cq_stat_t         cq_stat[2**CQN_W];
+logic             stat_cq_lost;
+
+logic [63:0]  cqe_addr;
+logic [127:0] cqe_data;
+logic         cqe_valid, cqe_ready, cqe_done;
 
 logic [WR_CNT_W-1:0] wr_req_cnt, wr_done_cnt;
 
@@ -165,15 +210,25 @@ regs_inst (
     .m_qp_conn(qp_conn),
     .m_qp_conn_valid(qp_conn_valid),
     .m_qp_conn_ready(qp_conn_ready),
-    .m_sq(sq),
-    .m_sq_valid(sq_valid),
-    .m_sq_ready(sq_ready),
-    .m_rq(rq),
-    .m_rq_valid(rq_valid),
-    .m_rq_ready(rq_ready),
+    .m_sq(reg_sq),
+    .m_sq_valid(reg_sq_valid),
+    .m_sq_ready(reg_sq_ready),
+    .m_rq(reg_rq),
+    .m_rq_valid(reg_rq_valid),
+    .m_rq_ready(reg_rq_ready),
     .s_cq(cq),
     .s_cq_valid(cq_valid),
     .s_cq_ready(cq_ready),
+    .cq_cfg_we(cq_cfg_we),
+    .cq_cfg_addr(cq_cfg_addr),
+    .cq_map_we(cq_map_we),
+    .cq_cfg_data(cq_cfg_data),
+    .cq_stat(cq_stat),
+    .wq_cfg_we(wq_cfg_we),
+    .wq_cfg_addr(wq_cfg_addr),
+    .wq_cfg_data(wq_cfg_data),
+    .sq_stat(wq_stat[0]),
+    .rq_stat(wq_stat[1]),
 
     .cc_stat_sel(cc_stat_sel),
     .cc_stat_rc(cc_stat_rc),
@@ -207,8 +262,131 @@ regs_inst (
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
     .stat_rq_len_err(stat_rq_len_err),
-    .stat_qp_failed(stat_qp_failed)
+    .stat_qp_failed(stat_qp_failed),
+    .stat_cq_lost(stat_cq_lost),
+    .stat_wq_err(stat_wq_err)
 );
+
+// ---------------------------------------------------------------------------
+// Work queues in host memory
+// ---------------------------------------------------------------------------
+
+wire [255:0]         host_sq_data;
+wire [WQ_QP_W-1:0]   host_sq_q;
+wire                 host_sq_valid, host_sq_ready;
+wire [127:0]         host_rq_data;
+wire [WQ_QP_W-1:0]   host_rq_q;
+wire                 host_rq_valid, host_rq_ready;
+
+telconic_wq_host #(
+    .WQE_BYTES(32)
+)
+sq_host_inst (
+    .clk(clk),
+    .rst(rst),
+    .cfg_we(wq_cfg_we[0]),
+    .cfg_addr(wq_cfg_addr),
+    .cfg_data(wq_cfg_data),
+    .stat(wq_stat[0]),
+    .room('1),
+    .rd_addr(wq_rd_addr[0]),
+    .rd_len(wq_rd_len[0]),
+    .rd_slot(wq_rd_slot[0]),
+    .rd_valid(wq_rd_valid[0]),
+    .rd_ready(wq_rd_ready[0]),
+    .sts_valid(wq_sts_valid[0]),
+    .sts_slot(wq_sts_slot),
+    .sts_error(wq_sts_error),
+    .ram_slot(wq_ram_slot[0]),
+    .ram_data(wq_ram_data[0]),
+    .m_wqe(host_sq_data),
+    .m_q(host_sq_q),
+    .m_valid(host_sq_valid),
+    .m_ready(host_sq_ready),
+    .stat_err(stat_wq_err[0])
+);
+
+// The engine has room for a few buffers per QP and refuses more, so the entries
+// are read when they fit
+telconic_wq_host #(
+    .WQE_BYTES(16),
+    .ONE_SLOT(1'b1)
+)
+rq_host_inst (
+    .clk(clk),
+    .rst(rst),
+    .cfg_we(wq_cfg_we[1]),
+    .cfg_addr(wq_cfg_addr),
+    .cfg_data(wq_cfg_data),
+    .stat(wq_stat[1]),
+    .room(rq_room),
+    .rd_addr(wq_rd_addr[1]),
+    .rd_len(wq_rd_len[1]),
+    .rd_slot(wq_rd_slot[1]),
+    .rd_valid(wq_rd_valid[1]),
+    .rd_ready(wq_rd_ready[1]),
+    .sts_valid(wq_sts_valid[1]),
+    .sts_slot(wq_sts_slot),
+    .sts_error(wq_sts_error),
+    .ram_slot(wq_ram_slot[1]),
+    .ram_data(wq_ram_data[1][WQ_BURST*128-1:0]),
+    .m_wqe(host_rq_data),
+    .m_q(host_rq_q),
+    .m_valid(host_rq_valid),
+    .m_ready(host_rq_ready),
+    .stat_err(stat_wq_err[1])
+);
+
+// requests: the two sources take turns
+sq_wqe_t host_sq;
+
+always_comb begin
+    host_sq.opcode = host_sq_data[4:0];
+    host_sq.qpn = 16'(host_sq_q);
+    host_sq.signal = host_sq_data[8];
+    host_sq.imm = host_sq_data[63:32];
+    host_sq.local_addr = host_sq_data[127:64];
+    host_sq.remote_addr = host_sq_data[191:128];
+    host_sq.len = host_sq_data[223:192];
+end
+
+sq_wqe_t sq_reg = '0;
+logic    sq_valid_reg = 1'b0;
+logic    sq_turn_reg = 1'b0;       // the host queues are next
+
+wire sq_free = !sq_valid_reg || sq_ready;
+wire sq_host = host_sq_valid && (sq_turn_reg || !reg_sq_valid);
+
+assign sq = sq_reg;
+assign sq_valid = sq_valid_reg;
+assign reg_sq_ready = sq_free && !sq_host;
+assign host_sq_ready = sq_free && sq_host;
+
+always_ff @(posedge clk) begin
+    if (sq_free) begin
+        sq_reg <= sq_host ? host_sq : reg_sq;
+        sq_valid_reg <= host_sq_valid || reg_sq_valid;
+        sq_turn_reg <= !sq_host;
+    end
+    if (rst) begin
+        sq_valid_reg <= 1'b0;
+    end
+end
+
+// receive buffers: no register here, telconic_wq_host counts on rq_room after an
+// entry is taken
+always_comb begin
+    rq = reg_rq;
+    if (!reg_rq_valid) begin
+        rq.qpn = 16'(host_rq_q);
+        rq.addr = host_rq_data[63:0];
+        rq.len = host_rq_data[95:64];
+    end
+end
+
+assign rq_valid = reg_rq_valid || host_rq_valid;
+assign reg_rq_ready = rq_ready;
+assign host_rq_ready = rq_ready && !reg_rq_valid;
 
 // ---------------------------------------------------------------------------
 // SQ fork: engine + payload fetch job for WRITE/SEND
@@ -378,6 +556,23 @@ dma_client_inst (
     .s_wr_job_ready(wr_job_ready),
     .s_axis_wr(axis_wr),
 
+    .s_wq_addr(wq_rd_addr),
+    .s_wq_len(wq_rd_len),
+    .s_wq_slot(wq_rd_slot),
+    .s_wq_valid(wq_rd_valid),
+    .s_wq_ready(wq_rd_ready),
+    .wq_sts_valid(wq_sts_valid),
+    .wq_sts_slot(wq_sts_slot),
+    .wq_sts_error(wq_sts_error),
+    .wq_ram_slot(wq_ram_slot),
+    .wq_ram_data(wq_ram_data),
+
+    .s_cqe_addr(cqe_addr),
+    .s_cqe_data(cqe_data),
+    .s_cqe_valid(cqe_valid),
+    .s_cqe_ready(cqe_ready),
+    .cqe_done(cqe_done),
+
     .wr_done_cnt(wr_done_cnt),
 
     .stat_rd_err(stat_dma_rd_err),
@@ -401,9 +596,35 @@ cq_fence_inst (
     .s_cq(eng_cq),
     .s_cq_valid(eng_cq_valid),
     .s_cq_ready(eng_cq_ready),
+    .m_cq(fence_cq),
+    .m_cq_valid(fence_cq_valid),
+    .m_cq_ready(fence_cq_ready)
+);
+
+telconic_cq_host
+cq_host_inst (
+    .clk(clk),
+    .rst(rst),
+    .cfg_we(cq_cfg_we),
+    .cfg_addr(cq_cfg_addr),
+    .map_we(cq_map_we),
+    .cfg_data(cq_cfg_data),
+    .stat(cq_stat),
+    .s_cq(fence_cq),
+    .s_cq_valid(fence_cq_valid),
+    .s_cq_ready(fence_cq_ready),
     .m_cq(cq),
     .m_cq_valid(cq_valid),
-    .m_cq_ready(cq_ready)
+    .m_cq_ready(cq_ready),
+    .m_wr_addr(cqe_addr),
+    .m_wr_data(cqe_data),
+    .m_wr_valid(cqe_valid),
+    .m_wr_ready(cqe_ready),
+    .wr_done(cqe_done),
+    .irq_num(host_irq_num),
+    .irq_valid(host_irq_valid),
+    .irq_ready(host_irq_ready),
+    .stat_lost(stat_cq_lost)
 );
 
 // ---------------------------------------------------------------------------
@@ -493,6 +714,7 @@ engine_inst (
     .s_rq(rq),
     .s_rq_valid(rq_valid),
     .s_rq_ready(rq_ready),
+    .rq_room(rq_room),
     .m_cq(eng_cq),
     .m_cq_valid(eng_cq_valid),
     .m_cq_ready(eng_cq_ready),
