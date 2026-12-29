@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // telconic: derived from Coyote/hw/hdl/network/rdma/roce_stack.sv (renamed). Original notices kept below.
-// Changed: the ICRC is added by telconic_roce_icrc_insert, because the original
-// module computes a wrong one when its output is stalled.
+// Changed: packets leave without the ICRC. telconic_roce_icrc_insert adds it behind this
+// module, because the original one computes a wrong one when its output is stalled.
 /**
  * This file is part of the Coyote <https://github.com/fpgasystems/Coyote>
  *
@@ -154,27 +154,17 @@ telconic_roce_flow inst_rdma_flow (
 
 ///////////////////////////////////////////////////////////////////////////
 //
-// Additions on the TX-path: the ICRC is computed and appended after the HLS-stack
+// TX-path: the ICRC is added outside, see the top of this file
 //
 //////////////////////////////////////////////////////////////////////////
 
 telconic_roce_axi4s #(.AXI4S_DATA_BITS(AXI_NET_BITS)) roce_to_icrc (.aclk(nclk), .aresetn(nresetn));
 
-// Integrate the ICRC-module on the outgoing datapath 
-telconic_roce_icrc_insert inst_icrc (
-    .clk(nclk),
-    .rst(!nresetn),
-    .s_tdata(roce_to_icrc.tdata),
-    .s_tkeep(roce_to_icrc.tkeep),
-    .s_tlast(roce_to_icrc.tlast),
-    .s_tvalid(roce_to_icrc.tvalid),
-    .s_tready(roce_to_icrc.tready),
-    .m_tdata(m_axis_tx.tdata),
-    .m_tkeep(m_axis_tx.tkeep),
-    .m_tlast(m_axis_tx.tlast),
-    .m_tvalid(m_axis_tx.tvalid),
-    .m_tready(m_axis_tx.tready)
-);
+assign m_axis_tx.tdata  = roce_to_icrc.tdata;
+assign m_axis_tx.tkeep  = roce_to_icrc.tkeep;
+assign m_axis_tx.tlast  = roce_to_icrc.tlast;
+assign m_axis_tx.tvalid = roce_to_icrc.tvalid;
+assign roce_to_icrc.tready = m_axis_tx.tready;
 
 ///////////////////////////////////////////////////////////////////////////
 //

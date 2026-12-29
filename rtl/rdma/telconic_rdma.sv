@@ -740,7 +740,6 @@ engine_inst (
 
     .local_ip(net_cfg.local_ip),
     .local_ip6(net_cfg.local_ip6),
-    .ipv6_en(net_cfg.ipv6_en),
     .retry_cfg(retry_cfg),
     .qp_err(qp_err),
     .engine_present(engine_present),

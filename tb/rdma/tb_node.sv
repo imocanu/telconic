@@ -251,6 +251,27 @@ task automatic counter(input int k, output int v);
     v = d;
 endtask
 
+// 0: IPv4, 1: IPv6, 2: IPv6 on odd QPs and IPv4 on the others
+int ip_mode = 0;
+
+function automatic bit qp_v6(input int qpn);
+    return ip_mode == 1 || (ip_mode == 2 && qpn[0]);
+endfunction
+
+// every byte is different, and the last four are the IPv4 address
+function automatic logic [127:0] ip6(input logic [31:0] ip);
+    return {96'h20010DB8_1122334455667788, ip};
+endfunction
+
+// own address, and only the needed IP versions enabled
+task automatic set_ip(input logic [31:0] ip);
+    logic [127:0] a;
+    a = ip6(ip);
+    wr(16'h0010, {30'd0, ip_mode != 0, ip_mode != 1});
+    if (ip_mode != 1) wr(16'h0014, ip);
+    if (ip_mode != 0) for (int i = 0; i < 4; i++) wr(16'h0030 + 16'(4*i), a[i*32 +: 32]);
+endtask
+
 // queue pair 'qpn' on both ends; PSNs as in a connection set up by software
 task automatic setup_qp(input logic [15:0] qpn, input logic [31:0] remote_ip,
         input logic [23:0] tx_psn, input logic [23:0] rx_psn, input logic [31:0] state = 32'd3);
@@ -269,7 +290,7 @@ task automatic setup_qp(input logic [15:0] qpn, input logic [31:0] remote_ip,
     n = '0;
     n.local_qpn = qpn;
     n.remote_qpn = 24'(qpn);
-    n.remote_ip_address = 128'(remote_ip);
+    n.remote_ip_address = qp_v6(int'(qpn)) ? ip6(remote_ip) : 128'(remote_ip);
     n.remote_udp_port = 16'd4791;
     w = 192'(n);
     for (int i = 0; i < 6; i++) wr(16'h0140 + 16'(4*i), w[i*32 +: 32]);

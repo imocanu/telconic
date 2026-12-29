@@ -91,7 +91,6 @@ module telconic_roce_engine
      */
     input  wire logic [31:0]          local_ip,         // a.b.c.d as 32'haabbccdd
     input  wire logic [127:0]         local_ip6,        // first address byte in [127:120]
-    input  wire logic                 ipv6_en,
     input  telconic_pkg::retry_cfg_t  retry_cfg,
     output wire logic [2**telconic_pkg::CORE_QP_W-1:0] qp_err,   // QPs in the error state
     output wire logic                 engine_present,
@@ -152,7 +151,6 @@ bridge_inst (
     .s_axis_rt_rd(s_axis_rt_rd),
     .local_ip(local_ip),
     .local_ip6(local_ip6),
-    .ipv6_en(ipv6_en),
     .retry_cfg(retry_cfg),
     .qp_err(qp_err),
     .stat_ibv_rx(stat_ibv_rx),

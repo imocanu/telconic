@@ -16,7 +16,8 @@
  *   - The stack has no receive queue; telconic_roce_rq adds it. It also handles
  *     received immediate data, with telconic_roce_rx_adjust.
  *   - telconic_roce_flow (in the stack) keeps the error state of the QPs.
- *   - The HLS core is built for IPv4.
+ *   - The HLS core is built for IPv4. telconic_roce_ip6_rx and telconic_roce_ip6_tx
+ *     change the headers of connections over IPv6, on this side of the ICRC.
  */
 
 `ifdef TELCONIC_ROCE_HLS
@@ -80,7 +81,6 @@ module telconic_roce_bridge
 
     input  wire logic [31:0]          local_ip,
     input  wire logic [127:0]         local_ip6,
-    input  wire logic                 ipv6_en,
     input  telconic_pkg::retry_cfg_t  retry_cfg,
     output wire logic [2**telconic_pkg::CORE_QP_W-1:0] qp_err,
     output wire logic [31:0]          stat_ibv_rx,
@@ -101,16 +101,8 @@ function automatic logic [31:0] bswap32(input logic [31:0] v);
     return {v[7:0], v[15:8], v[23:16], v[31:24]};
 endfunction
 
-function automatic logic [127:0] bswap128(input logic [127:0] v);
-    logic [127:0] r;
-    for (int i = 0; i < 16; i++) r[i*8 +: 8] = v[(15-i)*8 +: 8];
-    return r;
-endfunction
-
-// Local address for telconic_rocev2_ip. IPv4: the address is passed four times.
-// IPv6 needs an IPv6 build of the HLS core (IP_VERSION 6); the byte order below
-// follows the stack's LSB-first convention and is unverified.
-wire [127:0] hls_local_ip = ipv6_en ? bswap128(local_ip6) : {4{bswap32(local_ip)}};
+// a connection with an address above 32 bits uses IPv6
+wire conn_v6 = |s_qp_conn.remote_ip_address[127:32];
 
 // ---------------------------------------------------------------------------
 // RoCE stack interface instances
@@ -139,8 +131,8 @@ telconic_roce_metaintf #(.STYPE(logic[MEM_STS_BITS-1:0])) mem_wr_sts_if (.aclk(c
 // Streams
 // ---------------------------------------------------------------------------
 
-// network RX (telconic -> ICRC check -> receive queue check -> RoCE stack)
-telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_crc(), axis_rx_ok();
+// network RX (telconic -> ICRC check -> IPv6 to IPv4 -> receive queue check -> RoCE stack)
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_rx_crc(), axis_rx_ip4(), axis_rx_ok();
 telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(2)) axis_rx_rq();
 
 telconic_roce_icrc_check
@@ -150,6 +142,14 @@ icrc_check_inst (
     .s_axis(s_axis_rx),
     .m_axis(axis_rx_crc),
     .drop_cnt(stat_crc_drop)
+);
+
+telconic_roce_ip6_rx
+ip6_rx_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_axis(axis_rx_crc),
+    .m_axis(axis_rx_ip4)
 );
 
 telconic_pkg::mem_req_t stack_wr_req;
@@ -168,7 +168,7 @@ rq_inst (
     .s_rq_valid(s_rq_valid),
     .s_rq_ready(s_rq_ready),
     .rq_room(rq_room),
-    .s_axis_rx(axis_rx_crc),
+    .s_axis_rx(axis_rx_ip4),
     .m_axis_rx(axis_rx_rq),
     .s_wr_req(stack_wr_req),
     .s_wr_req_opcode(5'(wr_req_if.data.opcode)),
@@ -200,16 +200,51 @@ assign axis_rx.tlast  = axis_rx_ok.tlast;
 assign axis_rx.tvalid = axis_rx_ok.tvalid;
 assign axis_rx_ok.tready = axis_rx.tready;
 
-// network TX (RoCE stack -> telconic)
-assign m_axis_tx.tdata  = axis_tx.tdata;
-assign m_axis_tx.tkeep  = axis_tx.tkeep;
-assign m_axis_tx.tstrb  = axis_tx.tkeep;
+// network TX (RoCE stack -> IPv4 to IPv6 -> ICRC -> telconic)
+telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_tx_ip4(), axis_tx_ip();
+
+assign axis_tx_ip4.tdata  = axis_tx.tdata;
+assign axis_tx_ip4.tkeep  = axis_tx.tkeep;
+assign axis_tx_ip4.tstrb  = axis_tx.tkeep;
+assign axis_tx_ip4.tid    = '0;
+assign axis_tx_ip4.tdest  = '0;
+assign axis_tx_ip4.tuser  = '0;
+assign axis_tx_ip4.tlast  = axis_tx.tlast;
+assign axis_tx_ip4.tvalid = axis_tx.tvalid;
+assign axis_tx.tready = axis_tx_ip4.tready;
+
+telconic_roce_ip6_tx
+ip6_tx_inst (
+    .clk(clk),
+    .rst(rst),
+    .conn_we(s_qp_conn_valid && s_qp_conn_ready && conn_v6 && s_qp_conn.local_qpn[15:telconic_pkg::CORE_QP_W] == 0),
+    .conn_qpn(s_qp_conn.local_qpn[telconic_pkg::CORE_QP_W-1:0]),
+    .conn_ip6(s_qp_conn.remote_ip_address),
+    .local_ip6(local_ip6),
+    .s_axis(axis_tx_ip4),
+    .m_axis(axis_tx_ip)
+);
+
+telconic_roce_icrc_insert
+icrc_insert_inst (
+    .clk(clk),
+    .rst(rst),
+    .s_tdata(axis_tx_ip.tdata),
+    .s_tkeep(axis_tx_ip.tkeep),
+    .s_tlast(axis_tx_ip.tlast),
+    .s_tvalid(axis_tx_ip.tvalid),
+    .s_tready(axis_tx_ip.tready),
+    .m_tdata(m_axis_tx.tdata),
+    .m_tkeep(m_axis_tx.tkeep),
+    .m_tlast(m_axis_tx.tlast),
+    .m_tvalid(m_axis_tx.tvalid),
+    .m_tready(m_axis_tx.tready)
+);
+
+assign m_axis_tx.tstrb  = m_axis_tx.tkeep;
 assign m_axis_tx.tid    = '0;
 assign m_axis_tx.tdest  = '0;
 assign m_axis_tx.tuser  = '0;
-assign m_axis_tx.tlast  = axis_tx.tlast;
-assign m_axis_tx.tvalid = axis_tx.tvalid;
-assign axis_tx.tready = m_axis_tx.tready;
 
 // SQ payload (host -> gate -> RoCE stack)
 telconic_axis_if #(.DATA_W(AXI_NET_BITS), .KEEP_EN(1), .LAST_EN(1)) axis_sq_ok();
@@ -286,13 +321,10 @@ assign s_qp_ctx_ready  = qp_ctx_if.ready && !ctx_busy;
 
 always_comb begin
     qp_conn_if.data = rdma_qp_conn_t'(s_qp_conn);
-    if (|s_qp_conn.remote_ip_address[127:32]) begin
-        // IPv6
-        qp_conn_if.data.remote_ip_address = bswap128(s_qp_conn.remote_ip_address);
-    end else begin
-        // the core takes the upper 32 bits
-        qp_conn_if.data.remote_ip_address = {4{bswap32(s_qp_conn.remote_ip_address[31:0])}};
-    end
+    // The core takes the upper 32 bits. For IPv6 it gets an address that telconic_roce_ip6_tx
+    // recognizes.
+    qp_conn_if.data.remote_ip_address = {4{bswap32(conn_v6 ? telconic_roce_ip6_pkg::ip6_tag(s_qp_conn.local_qpn[7:0])
+            : s_qp_conn.remote_ip_address[31:0])}};
 end
 
 assign qp_conn_if.valid = s_qp_conn_valid;
@@ -473,7 +505,7 @@ roce_stack_inst (
     .s_axis_rdma_rd_rsp(axis_rd_rsp),
     .m_axis_rdma_wr(axis_wr),
 
-    .local_ip_address(hls_local_ip),
+    .local_ip_address(bswap32(local_ip)),
 
     .m_rdma_mem_rd_cmd(mem_rd_cmd_if),
     .m_rdma_mem_wr_cmd(mem_wr_cmd_if),

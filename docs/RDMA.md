@@ -30,12 +30,13 @@ network ─ DCQCN ─ ICRC check ─ receive queue check ─ RoCE core ─ ICRC 
 | Drops the payload of refused requests | `rtl/engine/telconic_roce_sq_gate.sv` |
 | Limits packets in flight, error state of the QPs | `rtl/engine/roce/telconic_roce_flow.sv` |
 | ICRC check (receive) and insert (transmit) | `rtl/engine/telconic_roce_icrc_check.sv`, `telconic_roce_icrc_insert.sv` |
+| IPv6 headers to IPv4 for the core, and back | `rtl/engine/telconic_roce_ip6_rx.sv`, `telconic_roce_ip6_tx.sv` |
 | Receive queues, filter in front of the core | `rtl/engine/telconic_roce_rq.sv` |
 | Removes immediate data, fills packets without data | `rtl/engine/telconic_roce_rx_adjust.sv` |
 | Connects the core to telconic | `rtl/engine/telconic_roce_bridge.sv` |
 | RoCE core (C++, Vitis HLS) | `hls/` |
 | Congestion control (DCQCN), transmit pacer | `rtl/cc/` |
-| Test benches | `tb/rdma/`, `tb/cc/` |
+| Test benches | `tb/rdma/`, `tb/cc/`, `tb/net/` |
 
 ## Done
 
@@ -309,9 +310,31 @@ with a margin of 0.009 ns. Place and route with a target that is 0.1 ns stricter
 the same target reached 0.153 ns.
 VCU118, synthesis only: 9% of the LUTs, estimated margin 0.584 ns.
 
+### Step 10a: IPv6
+
+The RoCE core is built for IPv4. A build for IPv6 would have lost IPv4, so the core stays as it
+is and the headers are changed around it.
+
+- Receive: after the ICRC check, the IPv6 header is replaced by an IPv4 header.
+- Transmit: for a connection over IPv6 the core gets the address 240.6.0.QP, which no real host
+  can have. Its packets get the IPv6 header with the address stored for the QP, then the ICRC.
+- Every connection chooses for itself: an address above 32 bits means IPv6. IPv4 and IPv6
+  connections work at the same time.
+- The ICRC logic knows the IPv6 fields that routers may change (traffic class, flow label, hop
+  limit).
+- CNPs and DCQCN work over IPv6 too.
+
+There are no new registers. `CTRL` bit 1 enables IPv6, `LOCAL_IP6` is the own address, and each
+destination needs an entry in `NEIGH` with the IPv6 bit.
+
+Result on the AS02MC04 after place and route: 102,581 LUTs (63%), no more block RAMs, timing met
+with a margin of 0.102 ns.
+VCU118, synthesis only: 9% of the LUTs, estimated margin 0.584 ns.
+
 ## Using it from software
 
-1. Set the local address, the neighbor entry and, if wanted, the memory regions.
+1. Set the local address (IPv4, IPv6 or both), the neighbor entries and, if wanted, the memory
+   regions.
 2. Write the QP context, then the connection. The QP context empties the receive queue.
 3. Post receive buffers (DMA addresses) before the other side sends. A WRITE with immediate
    needs one too.
@@ -355,7 +378,7 @@ A failure without a signaled request gives no completion and no interrupt. It on
 ## Tests
 
 `tb/rdma/run.sh` connects two RDMA blocks back to back in the Vivado simulator, with the real
-core. It takes about seven minutes. Every packet on the link is checked, including its ICRC.
+core. It takes about 20 minutes. Every packet on the link is checked, including its ICRC.
 
 | Parts | What they test |
 |---|---|
@@ -392,16 +415,25 @@ core. It takes about seven minutes. Every packet on the link is checked, includi
 | 39 | failed read, wrong doorbell, queue stopped at different times |
 | 40 | random requests with all queues in host memory and lost packets |
 | 41 | requests on both sides that wait for receive buffers, new QP setup, reset |
+| 42 | packets of every length: WRITE, READ, SEND, immediate data |
+| 43 | marked packets are answered with CNPs, on both QPs |
+| `v` after the number | the same over IPv6; the link changes flow label and hop limit like a router |
+| `m` after the number | the same with QP 1 over IPv6 and QP 2 over IPv4 |
 | `s` after the number | the same with random stalls on the link |
 | `n` after the number | the same with the narrower staging RAM of a card with 256-bit PCIe (AS02MC04) |
 
 `tb/cc/run.sh` tests the transmit pacer on its own: rates, order and content of the packets.
 
+`tb/net/run.sh` tests the network shim, IPv4 and IPv6: Ethernet header, neighbor table, VLAN, QoS,
+and which frames go to the NIC core.
+
 Nothing has run on a real card yet.
 
 ## Known limits
 
-- IPv4 only, 4096-byte path MTU. The retransmission buffer covers 4 QPs.
+- 4096-byte path MTU. The retransmission buffer covers 4 QPs.
+- One IPv4 and one IPv6 address. IPv6 extension headers are not supported; such packets go to the
+  NIC core. The flow label is always 0.
 - There is no RNR NAK, so the sender of a SEND or a WRITE with immediate finds out about a
   missing buffer only through its timeout: about 0.6 ms for the first three attempts, about
   40 ms for the later ones.
@@ -422,7 +454,9 @@ RTL, in the suggested order:
 
 | Step | Why |
 |---|---|
-| 10. RNR NAK, IPv6, smaller path MTU, retransmission for more QPs | Works with more networks and other RDMA cards. |
+| 10b. RNR NAK | The sender learns at once that a receive buffer is missing, without a timeout. Other RDMA cards use it. |
+| 10c. Smaller path MTU | Networks without jumbo frames. |
+| 10d. Retransmission for more than 4 QPs | More connections. Needs a copy of all packets in flight, so block RAM sets the limit. |
 | 5. Check `r_key` and give memory regions a protection domain | Needed before untrusted hosts can connect. |
 
 After that:

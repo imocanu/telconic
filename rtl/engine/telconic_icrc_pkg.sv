@@ -4,7 +4,8 @@
  *
  * CRC-32 over 8 bytes of ones, then the packet from the IP header on, with the
  * fields that switches may change replaced by ones (IPv4 without options: TOS,
- * TTL, IP and UDP checksum; BTH resv8a). The inverted CRC is sent least
+ * TTL, IP and UDP checksum; IPv6 without extension headers: traffic class, flow
+ * label, hop limit, UDP checksum; both: BTH resv8a). The inverted CRC is sent least
  * significant byte first.
  */
 
@@ -31,8 +32,17 @@ package telconic_icrc_pkg;
         return crc;
     endfunction
 
-    // bits of the first beat that count as ones: bytes 1, 8, 10, 11, 26, 27, 32
-    localparam logic [511:0] ICRC_MASK = (512'hFF << (1*8)) | (512'hFF << (8*8))
+    // bits of the first beat that count as ones
+    // IPv4: bytes 1, 8, 10, 11, 26, 27, 32
+    localparam logic [511:0] ICRC_MASK_V4 = (512'hFF << (1*8)) | (512'hFF << (8*8))
             | (512'hFFFF << (10*8)) | (512'hFFFF << (26*8)) | (512'hFF << (32*8));
+    // IPv6: bytes 0 (low half), 1, 2, 3, 7, 46, 47, 52
+    localparam logic [511:0] ICRC_MASK_V6 = 512'hFFFFFF0F | (512'hFF << (7*8))
+            | (512'hFFFF << (46*8)) | (512'hFF << (52*8));
+
+    // by the IP version of the packet
+    function automatic logic [511:0] icrc_mask(input logic [511:0] d);
+        return d[7:4] == 4'd6 ? ICRC_MASK_V6 : ICRC_MASK_V4;
+    endfunction
 
 endpackage

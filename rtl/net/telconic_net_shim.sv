@@ -55,7 +55,7 @@ module telconic_net_shim #(
     telconic_axis_if.src           m_core_axis_tx_cpl,
 
     /*
-     * RoCE engine side (clk, IPv4 packets without Ethernet header)
+     * RoCE engine side (clk, IP packets without Ethernet header)
      */
     telconic_axis_if.src           m_roce_axis_rx,
     telconic_axis_if.snk           s_roce_axis_tx,

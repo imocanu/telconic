@@ -54,7 +54,8 @@
  *   0x0100-0x0114, 0x0118  QP_CTX[0..5], QP_CTX_COMMIT. Requests of this QP that are
  *                             not finished complete with an error. State 5 puts the
  *                             QP into the error state.
- *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT
+ *   0x0140-0x0154, 0x0158  QP_CONN[0..5], QP_CONN_COMMIT. With an IP address above 32
+ *                             bits the connection uses IPv6, otherwise IPv4.
  *   0x0200-0x0218, 0x021C  SQ[0..6], SQ_COMMIT
  *   0x0240-0x024C, 0x0250  RQ[0..3], RQ_COMMIT: one buffer for an incoming SEND, or
  *                             for the completion of an incoming WRITE with immediate.
