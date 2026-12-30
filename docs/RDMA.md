@@ -331,6 +331,35 @@ Result on the AS02MC04 after place and route: 102,581 LUTs (63%), no more block 
 with a margin of 0.102 ns.
 VCU118, synthesis only: 9% of the LUTs, estimated margin 0.584 ns.
 
+### First run on real hardware: K7-480T, and a deadlock
+
+The K7-480T card (Kintex-7, `boards/k7_480t`) has no network port. It runs a loop test instead: two
+RDMA blocks in the FPGA, connected through a link that can lose and damage packets, each with a
+small host memory. The test is controlled over JTAG.
+
+The first run found a bug that the benches had missed. With lost packets, one side could stop
+sending for good, usually without an error. It needed WRITEs and READs from one side, requests
+from the other side at the same time, and queues that never ran empty; then it took about
+80,000 packets on average.
+
+- Cause: after a loss, the retransmitter of the core waited until its packets were taken. The
+  function that takes them was waiting itself, because the retransmitter did not accept the
+  next new request.
+- Fix: that function now has 32 credits for new requests, and the queues to the retransmitter
+  have room for all of them. It never waits in the middle of a request any more.
+- `tb/loop/run.sh` now has this traffic, with the loss patterns that stopped the core soonest.
+
+Result on the card, at 100 MHz, after the fix: 27 million requests (about 104 GB) over IPv4 and
+IPv6, with 0, 0.1 and 1% of the packets lost and the same share damaged; no wrong byte. Another
+145 million packets with 1 to 12% lost ran without a hang or a failed QP. One direction carries
+12.5 Gbit/s of data at this clock.
+
+What this does not show: Ethernet, PCIe, the 250 MHz clock of the network cards, and other
+vendors' RDMA cards.
+
+The fix on the AS02MC04 after place and route: 102,703 LUTs (63%), no more block RAMs, timing met
+with a margin of 0.177 ns.
+
 ## Using it from software
 
 1. Set the local address (IPv4, IPv6 or both), the neighbor entries and, if wanted, the memory
@@ -427,7 +456,22 @@ core. It takes about 20 minutes. Every packet on the link is checked, including 
 `tb/net/run.sh` tests the network shim, IPv4 and IPv6: Ethernet header, neighbor table, VLAN, QoS,
 and which frames go to the NIC core.
 
-Nothing has run on a real card yet.
+`tb/loop/run.sh` tests the design for the K7-480T card (`boards/k7_480t`) before it goes to the
+card: its host memory, the link that loses packets, and work queues that are always full, with
+requests from both sides. It takes about two minutes.
+
+On the K7-480T card itself, over JTAG:
+
+```bash
+vivado/project.sh --board k7_480t --rdma --bitstream --no-gui
+vivado -mode batch -source boards/k7_480t/loop_test.tcl -tclargs \
+    -load vivado/projects/k7_480t-rdma/telconic_k7_480t-rdma.runs/impl_1/telconic_k7_480t.bit
+```
+
+This loads the FPGA only; the flash of the card stays as it is. `-seconds 60` makes the long
+runs longer. The card needs a fan.
+
+No network card with telconic has run yet.
 
 ## Known limits
 

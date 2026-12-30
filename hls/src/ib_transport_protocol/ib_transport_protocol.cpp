@@ -1094,6 +1094,9 @@ void merge_rx_pkgs(
 // TX path
 // ------------------------------------------------------------------------------------------------
 
+// telconic: see local_req_handler
+const int INSERT_CREDITS = 32;
+
 /**
  * Local request handler
  */
@@ -1103,6 +1106,7 @@ void local_req_handler(
 #ifdef RETRANS_EN
 	stream<retransEvent>& retransEventFifo,
 	stream<retransAddrLen>& tx2retrans_insertAddrLen,
+	stream<bool>& tx2retrans_credit,
 #endif
 	stream<memCmdInternal>&	tx_local_memCmdFifo, //TODO rename
 	//stream<mqInsertReq<ap_uint<64> > >&	tx_localReadAddrFifo,
@@ -1119,6 +1123,18 @@ void local_req_handler(
 	event ev;
 	retransEvent rev;
     static ap_uint<32> retransCount = 0;
+
+#ifdef RETRANS_EN
+	// telconic: new requests that may be on their way to the retransmitter. Its queues have
+	// room for all of them, so neither this function nor the packets behind a request ever
+	// wait for the retransmitter. It may itself wait here, until its events are read.
+	static ap_uint<8> credits = INSERT_CREDITS;
+	if (!tx2retrans_credit.empty())
+	{
+		tx2retrans_credit.read();
+		credits++;
+	}
+#endif
 
 	//switch (lrh_state)
 	//{
@@ -1142,7 +1158,7 @@ void local_req_handler(
 		} 
 
 	}
-	else if (!s_axis_sq_meta.empty())
+	else if (!s_axis_sq_meta.empty() && credits != 0)
 #else
 
 	if (!s_axis_sq_meta.empty())
@@ -1162,6 +1178,7 @@ void local_req_handler(
 			tx_local_memCmdFifo.write(memCmdInternal(meta.op_code, meta.qpn, meta.laddr, meta.len, meta.host, PKG_NR, meta.offs));
 		}
 #ifdef RETRANS_EN
+		credits--;
 		tx2retrans_insertAddrLen.write(retransAddrLen(meta.laddr, meta.raddr, meta.len, meta.lst, meta.offs, meta.host, meta.imm));
 #endif
 	}
@@ -2330,7 +2347,8 @@ void three_merger(
 void merge_retrans_request(	
 	stream<retransMeta>&		tx2retrans_insertMeta,
 	stream<retransAddrLen>&		tx2retrans_insertAddrLen,
-	stream<retransEntry>&		tx2retrans_insertRequest
+	stream<retransEntry>&		tx2retrans_insertRequest,
+	stream<bool>&				tx2retrans_credit
 ) {
 #pragma HLS inline off
 #pragma HLS pipeline II=1
@@ -2343,6 +2361,7 @@ void merge_retrans_request(
 		tx2retrans_insertMeta.read(meta);
 		tx2retrans_insertAddrLen.read(addrlen);
 		tx2retrans_insertRequest.write(retransEntry(meta, addrlen));
+		tx2retrans_credit.write(true);
 	}
 }
 
@@ -2633,6 +2652,7 @@ void ib_transport_protocol(
 	#pragma HLS STREAM depth=2 variable=qpi2timer_reset
 	static stream<retransMeta> tx2retrans_insertMeta("tx2retrans_insertMeta");
 	static stream<retransAddrLen> tx2retrans_insertAddrLen("tx2retrans_insertAddrLen");
+	static stream<bool> tx2retrans_credit("tx2retrans_credit");
 	static stream<retransEntry>	tx2retrans_insertRequest("tx2retrans_insertRequest");
 	static stream<retransEvent> retransmitter2exh_eventFifo("retransmitter2exh_eventFifo");
 	#pragma HLS STREAM depth=2 variable=rxClearTimer_req
@@ -2642,8 +2662,10 @@ void ib_transport_protocol(
 	#pragma HLS STREAM depth=2 variable=rx2retrans_req
 	// telconic: at most one timeout per QP and one reset, see transport_timer
 	#pragma HLS STREAM depth=512 variable=timer2retrans_req
-	#pragma HLS STREAM depth=2 variable=tx2retrans_insertMeta
-	#pragma HLS STREAM depth=8 variable=tx2retrans_insertAddrLen
+	// telconic: all three at least INSERT_CREDITS
+	#pragma HLS STREAM depth=32 variable=tx2retrans_insertMeta
+	#pragma HLS STREAM depth=32 variable=tx2retrans_insertAddrLen
+	#pragma HLS STREAM depth=32 variable=tx2retrans_credit
 	#pragma HLS STREAM depth=2 variable=tx2retrans_insertRequest
 	#pragma HLS STREAM depth=8 variable=retransmitter2exh_eventFifo
 #endif
@@ -2808,6 +2830,7 @@ void ib_transport_protocol(
 #ifdef RETRANS_EN
 		retransmitter2exh_eventFifo,
 		tx2retrans_insertAddrLen,
+		tx2retrans_credit,
 #endif
 		tx_localMemCmdFifo,
 		//tx_readReqAddr_push,
@@ -2930,7 +2953,7 @@ void ib_transport_protocol(
     */
 
 #ifdef RETRANS_EN
-	merge_retrans_request(tx2retrans_insertMeta, tx2retrans_insertAddrLen, tx2retrans_insertRequest);
+	merge_retrans_request(tx2retrans_insertMeta, tx2retrans_insertAddrLen, tx2retrans_insertRequest, tx2retrans_credit);
 
 	transport_timer<INSTID>(
 		rxClearTimer_req,

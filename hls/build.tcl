@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
 # Generate the RoCEv2 core telconic_rocev2_ip. Run by build.sh in the build
-# directory, with TELCONIC_HLS_DIR and TELCONIC_HLS_PART set.
+# directory, with TELCONIC_HLS_DIR, TELCONIC_HLS_PART and TELCONIC_HLS_PERIOD (ns) set.
 
 set here $::env(TELCONIC_HLS_DIR)
 
 open_project -reset prj
 open_solution -reset s1
 set_part $::env(TELCONIC_HLS_PART)
-create_clock -period 4 -name default
+create_clock -period $::env(TELCONIC_HLS_PERIOD) -name default
 set_clock_uncertainty 27% default
 
 # the core's top function gets the module name that the RTL expects

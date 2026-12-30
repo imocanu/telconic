@@ -38,6 +38,7 @@
 |---|---|---|---|---|---|
 | AMD VCU118 (default) | `vcu118` | `xcvu9p-flga2104-2L-e` | Gen3 x16 | 2 × 25G | no, synthesis only |
 | Alibaba AS02MC04 | `as02mc04` | `xcku3p-ffvb676-1-e` | Gen3 x8 | 2 × 25G (SFP28) | yes, not yet tested on the card |
+| K7-480T (YPCB-00338, YZCA-00338) | `k7_480t` | `xc7k480tffg1156-2` | not used | none | RDMA loop test only (`--rdma`), runs on the card |
 
 The VCU118 has no pinout, PCIe IP or MAC yet.
 
@@ -69,7 +70,8 @@ vivado/project.sh --board as02mc04 --rdma --synth
 ```
 
 Without it, RDMA requests complete with an error. `tb/rdma/run.sh` tests two RDMA blocks
-connected back to back in the Vivado simulator, including lost and damaged packets. Limits:
+connected back to back in the Vivado simulator, including lost and damaged packets. The same
+loop runs in a real FPGA on the K7-480T card ([docs/RDMA.md](docs/RDMA.md#tests)). Limits:
 
 - WRITE, READ and SEND work, also with immediate data. QPs 0 to 15 have a receive queue for
   16 incoming messages each.
@@ -78,7 +80,7 @@ connected back to back in the Vivado simulator, including lost and damaged packe
 - 4096-byte path MTU, up to 4 queue pairs. One IPv4 and one IPv6 address.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - On the AS02MC04 the design uses 63% of the LUTs and meets timing, with little margin
-  (0.102 ns).
+  (0.177 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
 
@@ -105,7 +107,7 @@ a PTP clock, and drop counters (`ethtool -S`). Limits:
 
 ## ⚙️ Status
 
-> ⚠️ Early RTL: checked in simulation, not yet tested on hardware. The driver was tested in a virtual machine against the simulated RTL.
+> ⚠️ Early RTL: checked in simulation. Of the hardware, only the RDMA block has run in a real FPGA, connected to itself; no network card yet. The driver was tested in a virtual machine against the simulated RTL.
 
 ## 📄 License
 

@@ -4,4 +4,4 @@
 # uncertainty of tighten.tcl, so that the reports show the real timing.
 
 set_clock_uncertainty -setup 0 \
-    [get_clocks -filter {NAME =~ gtwiz_userclk_*x_srcclk_out* || NAME == pcie_user_clk}]
+    [get_clocks -filter {NAME =~ gtwiz_userclk_*x_srcclk_out* || NAME == pcie_user_clk || NAME == clk_mmcm}]
