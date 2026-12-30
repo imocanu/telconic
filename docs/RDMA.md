@@ -360,6 +360,30 @@ vendors' RDMA cards.
 The fix on the AS02MC04 after place and route: 102,703 LUTs (63%), no more block RAMs, timing met
 with a margin of 0.177 ns.
 
+### More tests on the K7-480T, and data at address 0
+
+The card test now has seven more parts, A1 to A7, for the features that had only run in
+simulation: queues in host memory, immediate data, memory regions, dead connections, resets,
+and random requests (see [Tests](#tests)). A1 to A6 passed at once. A7 found a second bug in the
+RoCE core.
+
+After a lost packet, a part of a WRITE could go to address 0 of the host memory. The sender got
+a normal completion. With memory regions on, the write was blocked and counted (counter 17), but
+the data was missing at its real place too.
+
+- Cause: every READ request that the core accepted also set the address of the next WRITE
+  packet of its QP to 0. In order this does no harm, because a WRITE starts with a new address.
+  But a READ that is repeated after a loss can arrive between the packets of a WRITE.
+- Fix: a READ request leaves this address as it is.
+- `tb/loop/run.sh` part 5 has WRITEs of three packets and READs on one QP, with lost packets. All
+  six runs failed before the fix.
+
+Result on the card after the fix: all parts pass. A7 ran for 30 minutes: 66 million random
+requests, 178 million packets, 4.3 million of them lost or damaged, no error.
+
+The AS02MC04 with this fix after place and route: 102,681 LUTs (63%), no more block RAMs, timing
+met with a margin of 0.125 ns.
+
 ## Using it from software
 
 1. Set the local address (IPv4, IPv6 or both), the neighbor entries and, if wanted, the memory
@@ -458,7 +482,7 @@ and which frames go to the NIC core.
 
 `tb/loop/run.sh` tests the design for the K7-480T card (`boards/k7_480t`) before it goes to the
 card: its host memory, the link that loses packets, and work queues that are always full, with
-requests from both sides. It takes about two minutes.
+requests from both sides, and long WRITEs mixed with READs. It takes about four minutes.
 
 On the K7-480T card itself, over JTAG:
 
@@ -468,8 +492,22 @@ vivado -mode batch -source boards/k7_480t/loop_test.tcl -tclargs \
     -load vivado/projects/k7_480t-rdma/telconic_k7_480t-rdma.runs/impl_1/telconic_k7_480t.bit
 ```
 
-This loads the FPGA only; the flash of the card stays as it is. `-seconds 60` makes the long
-runs longer. The card needs a fan.
+This loads the FPGA only; the flash of the card stays as it is. The card needs a fan. Without
+`-load` the test uses the design that is already in the FPGA. `-tests` selects parts, for example
+`-tests A2,A5`:
+
+| Part | What it tests |
+|---|---|
+| `basic` | WRITE, READ and SEND of 1 to 65535 bytes, any alignment, request rings with lost packets, speed (`-seconds`: length of each long run) |
+| `A1` | completion queues in host memory: full, exactly full, arming, numbers that wrap |
+| `A2` | receive buffers and SENDs from rings in both directions, up to 5% lost and 5% damaged; buffer too small or too late; queue errors |
+| `A3` | WRITE and SEND with immediate, 0 to 65400 bytes, 10% lost; requests without data |
+| `A4` | memory regions: other addresses, limits, direction, switched off, order |
+| `A5` | one QP or the whole link does not answer; new setup afterwards; default timeouts |
+| `A6` | 200 resets, and 200 new setups of one QP, in the middle of traffic |
+| `A7` | random requests, sizes, addresses and losses on 4 QPs from both sides, for `-minutes`. Only runs when it is named. |
+
+A7 prints the seed of a round that fails; `-tests A7 -seed <n> -minutes 0` repeats it.
 
 No network card with telconic has run yet.
 

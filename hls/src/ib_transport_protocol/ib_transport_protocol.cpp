@@ -702,7 +702,9 @@ void rx_exh_fsm(
 			RdmaExHeader<WIDTH> rdmaHeader = exHeader.getRdmaHeader();
 			// telconic: also without data, which still gets a response
 			readRequestFifo.write(readRequest(meta.dest_qp, rdmaHeader.getVirtualAddress(), rdmaHeader.getLength(), meta.psn, wrCnt));
-			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1));
+			// telconic: keep the address. A repeated READ can come between the packets
+			// of a WRITE, and the rest of the WRITE went to address 0.
+			rxExh2msnTable_upd_req.write(rxMsnReq(meta.dest_qp, dmaMeta.msn+1, dmaMeta.vaddr, dmaMeta.dma_length, dmaMeta.lst));
 			pe_fsmState = META;
 			break;
 		}

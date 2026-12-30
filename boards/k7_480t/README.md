@@ -12,6 +12,7 @@ each other inside the FPGA, controlled over JTAG.
 | `telconic_loop_host.sv` | takes the place of PCIe and host memory, 256 KB for each block |
 | `telconic_loop_link.sv` | link that loses and damages packets |
 | `loop_test.tcl` | the test, for Vivado |
+| `loop_tests_a.tcl` | its parts A1 to A7 |
 
 [docs/RDMA.md](../../docs/RDMA.md#tests) shows how to build and run it. LEDs: red error, green
 clock, yellow traffic.
