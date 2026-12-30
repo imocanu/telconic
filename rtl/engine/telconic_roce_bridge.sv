@@ -92,6 +92,7 @@ module telconic_roce_bridge
     output wire logic                 stat_rq_no_buf,
     output wire logic                 stat_rx_unsupported,
     output wire logic                 stat_rq_len_err,
+    output wire logic                 stat_rx_stall_drop,
     output wire logic                 stat_qp_failed
 );
 
@@ -141,7 +142,8 @@ icrc_check_inst (
     .rst(rst),
     .s_axis(s_axis_rx),
     .m_axis(axis_rx_crc),
-    .drop_cnt(stat_crc_drop)
+    .drop_cnt(stat_crc_drop),
+    .stat_stall_drop(stat_rx_stall_drop)
 );
 
 telconic_roce_ip6_rx

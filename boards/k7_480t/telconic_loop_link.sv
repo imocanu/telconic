@@ -24,7 +24,9 @@
 `default_nettype none
 
 module telconic_loop_link #(
-    parameter logic [31:0] LFSR_INIT = 32'h1
+    parameter logic [31:0] LFSR_INIT = 32'h1,
+    // beats the link holds
+    parameter int DEPTH = 512
 )
 (
     input  wire logic         clk,
@@ -56,7 +58,6 @@ module telconic_loop_link #(
 
 // the longest packet: 4096 bytes and all headers
 localparam int MAX_BEATS = 68;
-localparam int DEPTH = 512;
 
 logic [31:0] lfsr_reg = LFSR_INIT;
 logic        first_reg = 1'b1;

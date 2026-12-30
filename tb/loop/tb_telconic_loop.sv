@@ -7,6 +7,9 @@
  * 5 long WRITEs and READs on one QP with a bad link (+seed), 6 packets out of order, sent
  * twice, delayed and marked, congestion control on (+seed), 7 through the network blocks
  * (+seed: 1 bad FCS, 2 slow receiver, 3 the same with flow control). run.sh runs them all.
+ *
+ * With SHORT_LINK defined the links hold only 128 beats. Part 4 with packets sent twice then
+ * fills both of them, which once stopped both ends for good.
  */
 
 `timescale 1ns / 1ps
@@ -103,6 +106,11 @@ logic        awvalid = 1'b0, wvalid = 1'b0, bready = 1'b0, arvalid = 1'b0, rread
 wire         awready, wready, bvalid, arready, rvalid, rlast;
 wire  [31:0] rdata;
 wire         led_error, led_traffic;
+
+`ifdef SHORT_LINK
+defparam dut.node[0].link_inst.DEPTH = 128;
+defparam dut.node[1].link_inst.DEPTH = 128;
+`endif
 
 telconic_loop_core dut (
     .clk(clk), .rst(rst), .net_clk(net_clk),
