@@ -5,7 +5,8 @@
  * 2 work queues with a bad link, 3 bad address and reset,
  * 4 WRITE and READ from both ends with a bad link (+seed: which packets are lost),
  * 5 long WRITEs and READs on one QP with a bad link (+seed), 6 packets out of order, sent
- * twice, delayed and marked, congestion control on (+seed). run.sh runs them all.
+ * twice, delayed and marked, congestion control on (+seed), 7 through the network blocks
+ * (+seed: 1 bad FCS, 2 slow receiver, 3 the same with flow control). run.sh runs them all.
  */
 
 `timescale 1ns / 1ps
@@ -93,6 +94,8 @@ localparam logic [31:0] SRC = 32'h10000, DST = 32'h20000;
 logic clk = 1'b0;
 logic rst = 1'b1;
 always #5 clk = !clk;
+logic net_clk = 1'b0;
+always #3.2 net_clk = !net_clk;
 
 logic [31:0] awaddr = '0, wdata = '0, araddr = '0;
 logic [7:0]  awlen = '0, arlen = '0;
@@ -102,7 +105,7 @@ wire  [31:0] rdata;
 wire         led_error, led_traffic;
 
 telconic_loop_core dut (
-    .clk(clk), .rst(rst),
+    .clk(clk), .rst(rst), .net_clk(net_clk),
     .s_axi_awaddr(awaddr), .s_axi_awlen(awlen), .s_axi_awvalid(awvalid), .s_axi_awready(awready),
     .s_axi_wdata(wdata), .s_axi_wvalid(wvalid), .s_axi_wready(wready),
     .s_axi_bvalid(bvalid), .s_axi_bready(bready),
@@ -649,6 +652,87 @@ initial begin
             $display("     link %0d: %0d more lost because it was full", i, v);
         end
         $display("%-4s packets out of order, twice, late, marked (%0t)", errors == e0 ? "ok" : "FAIL", $realtime);
+    end
+
+    // Ethernet and the network blocks between the two ends, with other frames at the same time
+    if (part == 7) begin
+        automatic logic [127:0] ip;
+        automatic logic [31:0] over[2], paused[2];
+        e0 = errors;
+        if (!$value$plusargs("seed=%d", seed)) seed = 1;
+        wr(TEST + 32'h4, 1);
+        wr(TEST + 32'hC0, 32'h0000_040D | (seed == 3 ? 2 : 0));
+        start_up();
+        for (int n = 0; n < 2; n++) begin
+            set_ip(1-n, ip);
+            // neighbor 5: the other side
+            for (int i = 0; i < 4; i++) wr(node(n) + 32'h4A0 + 32'(4*i), ip[i*32 +: 32]);
+            wr(node(n) + 32'h4B0, 32'hC0DE_0000 + 32'(1-n));
+            wr(node(n) + 32'h4B4, 32'h8000_0200 | (ip_mode ? 32'h4000_0000 : 0));
+            wr(node(n) + 32'h18, 32'hC0DE_0000 + 32'(n));
+            wr(node(n) + 32'h1C, 32'h200);
+            // slower than JTAG would see it: no timeouts while a receiver is slow
+            wr(node(n) + 32'h58, {16'd1000, 12'd400, 4'd15});
+            if (seed != 1) begin
+                wr(node(n) + 32'h40, 32'h0003_5123);
+                wr(node(n) + 32'h44, 32'h0000_019A);
+                wr(TEST + 32'hC4 + 32'(4*n), 40);
+            end else wr(TEST + 32'hCC + 32'(4*n), 1500);
+            if (seed == 3) wr(node(n) + 32'h50, 32'hB);
+            pattern(n, 0, SRC, 4*4096, 32'h9000 + 32'(n));
+            pattern(n, 0, DST, 4*4096, 32'h1);
+        end
+        LOG2 = 5;
+        // a READ and the WRITE from the other side bring the same data to the same place
+        ring(0, 1, SQ_OP_WRITE, 4096);
+        ring(0, 2, SQ_OP_READ, 4096);
+        ring(1, 3, SQ_OP_WRITE, 4096);
+        ring(1, 4, SQ_OP_READ, 4096);
+        for (int r = 1; r <= 2; r++) begin
+            wr(node(0) + 32'h102C, 32'(r << LOG2));
+            wr(node(0) + 32'h104C, 32'(r << LOG2));
+            wr(node(1) + 32'h106C, 32'(r << LOG2));
+            wr(node(1) + 32'h108C, 32'(r << LOG2));
+            for (int k = 0; k < 4 && errors == e0; k++) begin
+                v = 0;
+                for (int t = 0; t < 200000 && v == 0; t++) rd(node(k/2) + 32'h300, v);
+                if (v == 0) fail("no completion");
+                rd(node(k/2) + 32'h304, v);
+                e = '0;
+                e[31:0] = v;
+                if (e.error) fail($sformatf("completion %h", v));
+            end
+        end
+        // stop the other frames, let the last ones arrive
+        wr(TEST + 32'hC0, 32'h0000_0401 | (seed == 3 ? 2 : 0));
+        repeat (20000) @(posedge clk);
+        for (int n = 0; n < 2; n++) begin
+            check("data through the network", n, DST, 4*4096, 32'h9000 + 32'(1-n));
+            rd(node(n) + 32'h848, over[n]);
+            rd(node(n) + 32'h84C, w);
+            rd_burst(TEST + 32'h100 + 32'(64*n), 10);
+            paused[n] = buf_r[5];
+            $display("     wire %0d: %0d RoCE frames, %0d bad, %0d others, %0d paused cycles; host %0d lost %0d", n, buf_r[0], buf_r[1], buf_r[2], buf_r[5], n, over[n]);
+            if (buf_r[3] != 0) fail($sformatf("a frame with a hole, %0d cycles", buf_r[3]));
+            if (buf_r[6] < 20 || buf_r[2] != buf_r[6] || buf_r[7] != buf_r[6] || buf_r[8] != 0 || buf_r[9] != buf_r[6])
+                fail($sformatf("other frames: %0d sent, %0d on the wire, %0d received, %0d wrong, %0d completed", buf_r[6], buf_r[2], buf_r[7], buf_r[8], buf_r[9]));
+            // bad frames of this wire are counted on the other side
+            rd(node(1-n) + 32'h84C, w);
+            if (w != buf_r[1] || (seed == 1) != (w != 0)) fail($sformatf("%0d bad frames counted, %0d on the wire", w, buf_r[1]));
+            if ((seed == 2) != (over[n] != 0)) fail($sformatf("host %0d: %0d frames lost in the receive FIFO", n, over[n]));
+            if ((seed == 3) != (paused[n] != 0)) fail($sformatf("wire %0d: %0d cycles paused", n, paused[n]));
+        end
+        // no neighbor: nothing is sent
+        wr(node(0) + 32'h4B4, 0);
+        rd(node(0) + 32'h808, v);
+        rd(TEST + 32'h100, w);
+        post(0, SQ_OP_WRITE, 1, SRC, DST, 64);
+        repeat (3000) @(posedge clk);
+        rd(node(0) + 32'h808, e[31:0]);
+        if (e[31:0] == v) fail("missing neighbor not counted");
+        rd(TEST + 32'h100, v);
+        if (v != w) fail("frame without a neighbor");
+        $display("%-4s through the network blocks (%0t)", errors == e0 ? "ok" : "FAIL", $realtime);
     end
 
     if (part == 3) begin

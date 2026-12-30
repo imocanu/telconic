@@ -23,7 +23,7 @@ files() {
         esac
     done <"$1"
 }
-mapfile -t src < <(for f in lib/lib.f common/common.f rdma/rdma.f cc/cc.f engine/engine_hls.f engine/engine.f; do
+mapfile -t src < <(for f in lib/lib.f common/common.f rdma/rdma.f net/net.f cc/cc.f engine/engine_hls.f engine/engine.f; do
     files "$root/rtl/$f"; done | awk '!seen[$0]++')
 
 mkdir -p "$here/build"
@@ -36,7 +36,7 @@ xvlog --nolog -sv -d TELCONIC_ROCE_HLS -i "$root/rtl/engine/roce" "$root/rtl/tel
 xelab --nolog -L core --mt 8 --timescale 1ns/1ps -s tb tb_telconic_loop >elab.txt || { grep ERROR elab.txt; exit 1; }
 # IPv4 and IPv6, every part in its own directory, all at the same time
 # part 4 with the loss patterns that once stopped the core soonest
-runs=$(echo {4,6}-{0,1,2,3} {4,6}-4-{5,9,11,14} {4,6}-5-{1,2,3} {4,6}-6-{1,2,3})
+runs=$(echo {4,6}-{0,1,2,3} {4,6}-4-{5,9,11,14} {4,6}-5-{1,2,3} {4,6}-{6,7}-{1,2,3})
 for r in $runs; do
     rm -rf "run$r"
     mkdir "run$r"

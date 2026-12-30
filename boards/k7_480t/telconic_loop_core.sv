@@ -19,6 +19,15 @@
  *                delay in cycles of a packet held back or copied, [20] 1: a full link loses
  *                packets, 0: the sender waits
  *     74 + 4*i   link i: packets lost because it was full
+ *     C0 network: [0] 1: the packets go through telconic_loop_net (Ethernet, a network block
+ *        at each end) and then through the link; change it only without traffic. [1] the wire obeys
+ *        pause requests, [2] host 0 sends other frames too, [3] host 1, [15:8] gap between
+ *        these frames in units of 16 cycles
+ *     C4 + 4*n   RDMA block n takes a beat from the network only every 1 + [15:0] cycles
+ *     CC + 4*i   wire i: [15:0] wrong FCS, probability / 65536
+ *     100 + 40*i wire i, see telconic_loop_net: RoCE frames, bad ones, other frames,
+ *                underruns, cycles with a pause request, cycles paused, NIC frames sent,
+ *                received, wrong, completed
  *     80 + 20*n  pattern engine of host n:
  *       00 address, 04 bytes, 08 seed, 0C write 1: fill, 2: compare; read: [0] busy
  *       10 rows that differ, 14 first one
@@ -37,6 +46,8 @@ module telconic_loop_core #(
 (
     input  wire logic         clk,
     input  wire logic         rst,
+    // the Ethernet side of the network blocks
+    input  wire logic         net_clk,
 
     input  wire logic [31:0]  s_axi_awaddr,
     input  wire logic [7:0]   s_axi_awlen,
@@ -130,6 +141,9 @@ logic        node_rst_reg = 1'b1;
 logic [31:0] fault_reg[2] = '{default: '0};
 logic [31:0] late_cfg_reg[2] = '{default: '0};
 logic [31:0] mark_cfg_reg[2] = '{default: '0};
+logic [31:0] net_ctrl_reg = '0;
+logic [15:0] slow_reg[2] = '{default: '0};
+logic [15:0] fcs_reg[2] = '{default: '0};
 logic        clear_reg = 1'b0;
 logic [31:0] pat_addr_reg[2] = '{default: '0};
 logic [31:0] pat_len_reg[2] = '{default: '0};
@@ -140,6 +154,7 @@ logic        test_ack_reg = 1'b0;
 logic [31:0] test_rdata_reg = '0;
 
 wire [31:0] stat[2][9];
+wire [31:0] net_stat[2][10];
 wire [1:0]  pat_busy;
 wire [31:0] pat_errors[2];
 wire [MEM_AW-1:0] pat_first_bad[2];
@@ -156,19 +171,24 @@ always_ff @(posedge clk) begin
     test_ack_reg <= bus_req && sel_test && !test_ack_reg;
 
     if (test_we) begin
-        case (addr_reg[7:0])
-            8'h04: soft_rst_reg <= wdata_reg[0];
-            8'h08: fault_reg[0] <= wdata_reg;
-            8'h0C: fault_reg[1] <= wdata_reg;
-            8'h10: clear_reg <= 1'b1;
-            8'h64: late_cfg_reg[0] <= wdata_reg;
-            8'h68: late_cfg_reg[1] <= wdata_reg;
-            8'h6C: mark_cfg_reg[0] <= wdata_reg;
-            8'h70: mark_cfg_reg[1] <= wdata_reg;
-            8'h80, 8'hA0: pat_addr_reg[pat_sel] <= wdata_reg;
-            8'h84, 8'hA4: pat_len_reg[pat_sel] <= wdata_reg;
-            8'h88, 8'hA8: pat_seed_reg[pat_sel] <= wdata_reg;
-            8'h8C, 8'hAC: begin
+        case (addr_reg[8:0])
+            9'h04: soft_rst_reg <= wdata_reg[0];
+            9'h08: fault_reg[0] <= wdata_reg;
+            9'h0C: fault_reg[1] <= wdata_reg;
+            9'h10: clear_reg <= 1'b1;
+            9'h64: late_cfg_reg[0] <= wdata_reg;
+            9'h68: late_cfg_reg[1] <= wdata_reg;
+            9'h6C: mark_cfg_reg[0] <= wdata_reg;
+            9'h70: mark_cfg_reg[1] <= wdata_reg;
+            9'hC0: net_ctrl_reg <= wdata_reg;
+            9'hC4: slow_reg[0] <= wdata_reg[15:0];
+            9'hC8: slow_reg[1] <= wdata_reg[15:0];
+            9'hCC: fcs_reg[0] <= wdata_reg[15:0];
+            9'hD0: fcs_reg[1] <= wdata_reg[15:0];
+            9'h80, 9'hA0: pat_addr_reg[pat_sel] <= wdata_reg;
+            9'h84, 9'hA4: pat_len_reg[pat_sel] <= wdata_reg;
+            9'h88, 9'hA8: pat_seed_reg[pat_sel] <= wdata_reg;
+            9'h8C, 9'hAC: begin
                 pat_start_reg[pat_sel] <= |wdata_reg[1:0];
                 pat_check_reg <= wdata_reg[1];
             end
@@ -206,8 +226,14 @@ always_ff @(posedge clk) begin
         8'h8C, 8'hAC: test_rdata_reg <= {31'd0, pat_busy[pat_sel] || pat_start_reg[pat_sel]};
         8'h90, 8'hB0: test_rdata_reg <= pat_errors[pat_sel];
         8'h94, 8'hB4: test_rdata_reg <= 32'(pat_first_bad[pat_sel]);
+        8'hC0: test_rdata_reg <= net_ctrl_reg;
+        8'hC4: test_rdata_reg <= 32'(slow_reg[0]);
+        8'hC8: test_rdata_reg <= 32'(slow_reg[1]);
+        8'hCC: test_rdata_reg <= 32'(fcs_reg[0]);
+        8'hD0: test_rdata_reg <= 32'(fcs_reg[1]);
         default: test_rdata_reg <= '0;
     endcase
+    if (addr_reg[8]) test_rdata_reg <= addr_reg[5:2] < 10 && !addr_reg[7] ? net_stat[addr_reg[6]][addr_reg[5:2]] : '0;
 
     if (rst) begin
         soft_rst_reg <= 1'b1;
@@ -215,6 +241,9 @@ always_ff @(posedge clk) begin
         fault_reg <= '{default: '0};
         late_cfg_reg <= '{default: '0};
         mark_cfg_reg <= '{default: '0};
+        net_ctrl_reg <= '0;
+        slow_reg <= '{default: '0};
+        fcs_reg <= '{default: '0};
     end
 end
 
@@ -223,6 +252,35 @@ end
 // ---------------------------------------------------------------------------
 
 telconic_axis_if #(.DATA_W(512), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) tx[2](), rx[2]();
+// inputs and outputs of the links, and the network blocks
+telconic_axis_if #(.DATA_W(512), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) link_in[2](), link_out[2]();
+telconic_axis_if #(.DATA_W(512), .KEEP_EN(1), .LAST_EN(1), .USER_EN(1), .USER_W(1)) net_tx[2](), net_rx[2]();
+
+wire use_net = net_ctrl_reg[0];
+telconic_pkg::net_cfg_t net_cfg[2];
+telconic_pkg::neigh_t   neigh[2][8];
+wire [1:0] net_rx_pkt, net_rx_overflow, net_rx_bad_frame, net_tx_pkt, net_tx_neigh_miss;
+
+telconic_loop_net
+net_inst (
+    .clk(clk),
+    .rst(node_rst_reg),
+    .net_clk(net_clk),
+    .s_roce_tx(net_tx),
+    .m_roce_rx(net_rx),
+    .cfg(net_cfg),
+    .neigh(neigh),
+    .obey_pause(net_ctrl_reg[1]),
+    .nic_enable(net_ctrl_reg[3:2]),
+    .nic_gap(net_ctrl_reg[15:8]),
+    .bad_p(fcs_reg),
+    .stat_rx_pkt(net_rx_pkt),
+    .stat_rx_overflow(net_rx_overflow),
+    .stat_rx_bad_frame(net_rx_bad_frame),
+    .stat_tx_pkt(net_tx_pkt),
+    .stat_tx_neigh_miss(net_tx_neigh_miss),
+    .stat(net_stat)
+);
 
 wire [1:0]  node_ack;
 wire [31:0] node_rdata[2];
@@ -331,18 +389,59 @@ for (genvar n = 0; n < 2; n++) begin : node
         .dma_ram_rd(ram),
         .s_axis_net_rx(rx[n]),
         .m_axis_net_tx(tx[n]),
-        .net_cfg(),
-        .neigh(),
-        .stat_rx_roce_pkt(1'b0),
-        .stat_rx_roce_overflow(1'b0),
-        .stat_rx_roce_bad_frame(1'b0),
-        .stat_tx_roce_pkt(1'b0),
-        .stat_tx_neigh_miss(1'b0),
+        .net_cfg(net_cfg[n]),
+        .neigh(neigh[n]),
+        .stat_rx_roce_pkt(net_rx_pkt[n]),
+        .stat_rx_roce_overflow(net_rx_overflow[n]),
+        .stat_rx_roce_bad_frame(net_rx_bad_frame[n]),
+        .stat_tx_roce_pkt(net_tx_pkt[n]),
+        .stat_tx_neigh_miss(net_tx_neigh_miss[n]),
         .cq_irq(),
         .host_irq_num(),
         .host_irq_valid(),
         .host_irq_ready(1'b1)
     );
+
+    // straight to the link, or through the network first
+    assign net_tx[n].tdata  = tx[n].tdata;
+    assign net_tx[n].tkeep  = tx[n].tkeep;
+    assign net_tx[n].tstrb  = tx[n].tkeep;
+    assign net_tx[n].tid    = '0;
+    assign net_tx[n].tdest  = '0;
+    assign net_tx[n].tuser  = tx[n].tuser;
+    assign net_tx[n].tlast  = tx[n].tlast;
+    assign net_tx[n].tvalid = tx[n].tvalid && use_net;
+    assign tx[n].tready = use_net ? net_tx[n].tready : link_in[n].tready;
+
+    assign link_in[n].tdata  = use_net ? net_rx[1-n].tdata : tx[n].tdata;
+    assign link_in[n].tkeep  = use_net ? net_rx[1-n].tkeep : tx[n].tkeep;
+    assign link_in[n].tstrb  = link_in[n].tkeep;
+    assign link_in[n].tid    = '0;
+    assign link_in[n].tdest  = '0;
+    assign link_in[n].tuser  = '0;
+    assign link_in[n].tlast  = use_net ? net_rx[1-n].tlast : tx[n].tlast;
+    assign link_in[n].tvalid = use_net ? net_rx[1-n].tvalid : tx[n].tvalid;
+    assign net_rx[1-n].tready = use_net && link_in[n].tready;
+
+    // a slow receiver
+    logic [15:0] slow_cnt_reg = '0;
+    wire         open = slow_cnt_reg == 0;
+
+    always_ff @(posedge clk) begin
+        if (rx[n].tvalid && rx[n].tready) slow_cnt_reg <= slow_reg[n];
+        else if (!open) slow_cnt_reg <= slow_cnt_reg - 1;
+        if (node_rst_reg) slow_cnt_reg <= '0;
+    end
+
+    assign rx[n].tdata  = link_out[n].tdata;
+    assign rx[n].tkeep  = link_out[n].tkeep;
+    assign rx[n].tstrb  = link_out[n].tkeep;
+    assign rx[n].tid    = '0;
+    assign rx[n].tdest  = '0;
+    assign rx[n].tuser  = '0;
+    assign rx[n].tlast  = link_out[n].tlast;
+    assign rx[n].tvalid = link_out[n].tvalid && open;
+    assign link_out[n].tready = rx[n].tready && open;
 
     // from this end to the other
     telconic_loop_link #(
@@ -351,8 +450,8 @@ for (genvar n = 0; n < 2; n++) begin : node
     link_inst (
         .clk(clk),
         .rst(node_rst_reg),
-        .s_axis(tx[n]),
-        .m_axis(rx[1-n]),
+        .s_axis(link_in[n]),
+        .m_axis(link_out[1-n]),
         .drop_p(fault_reg[n][15:0]),
         .bad_p(fault_reg[n][31:16]),
         .hold_p(late_cfg_reg[n][15:0]),
