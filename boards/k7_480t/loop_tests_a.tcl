@@ -779,7 +779,8 @@ proc test_A6 {} {
 # random ones, repeated, so every pass writes the same data to the same place. Each has its
 # own place in the 16 KB that the QP has in WDST and RDST. Both are cleared before every
 # pass, or an earlier pass would hide missing data.
-proc random_round {seed ms} {
+# extra: more settings, after the link is set up
+proc random_round {seed ms {extra {}}} {
     expr {srand($seed)}
     # the first values of similar seeds are similar
     for {set i 0} {$i < 10} {incr i} { rand_to 1 }
@@ -787,6 +788,7 @@ proc random_round {seed ms} {
     retry 15 100 400
     set p [lindex {0 0 0.001 0.01 0.05} [rand_to 4]]
     loss $p [expr {rand() < 0.5 ? $p : 0}]
+    eval $extra
     set V [expr {rand() < 0.5 ? 0 : 0x123400000000}]
     if {$V} {
         foreach n {0 1} {
