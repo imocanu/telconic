@@ -34,7 +34,12 @@ if [ -d "$multi" ]; then
     export CPLUS_INCLUDE_PATH=/usr/include/x86_64-linux-gnu${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}
 fi
 
-export TELCONIC_HLS_DIR=$here TELCONIC_HLS_PART=$part
+# clock period in ns: the 7 series is too slow for 250 MHz
+case $part in
+    xc7*) period=8 ;;
+    *)    period=4 ;;
+esac
+export TELCONIC_HLS_DIR=$here TELCONIC_HLS_PART=$part TELCONIC_HLS_PERIOD=$period
 if ! vitis-run --mode hls --tcl "$here/build.tcl" >hls.log 2>&1; then
     grep '^ERROR' hls.log >&2 || tail -n 20 hls.log >&2
     exit 1
