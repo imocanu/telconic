@@ -10,9 +10,10 @@ each other inside the FPGA, controlled over JTAG.
 | `telconic_k7_480t.sv` | top level: clock (100 MHz), reset, JTAG, LEDs |
 | `telconic_loop_core.sv` | the two RDMA blocks and the registers of the test |
 | `telconic_loop_host.sv` | takes the place of PCIe and host memory, 256 KB for each block |
-| `telconic_loop_link.sv` | link that loses and damages packets |
+| `telconic_loop_link.sv` | link that loses, damages, delays, copies and marks packets |
 | `loop_test.tcl` | the test, for Vivado |
 | `loop_tests_a.tcl` | its parts A1 to A7 |
+| `loop_tests_b.tcl` | its parts B1 and B2 |
 
 [docs/RDMA.md](../../docs/RDMA.md#tests) shows how to build and run it. LEDs: red error, green
 clock, yellow traffic.

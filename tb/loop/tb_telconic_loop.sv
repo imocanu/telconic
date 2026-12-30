@@ -4,30 +4,84 @@
  * same AXI4 port. +ip=1: over IPv6. +part=N: 0 memory and single requests, 1 work queues,
  * 2 work queues with a bad link, 3 bad address and reset,
  * 4 WRITE and READ from both ends with a bad link (+seed: which packets are lost),
- * 5 long WRITEs and READs on one QP with a bad link (+seed). run.sh runs them all.
+ * 5 long WRITEs and READs on one QP with a bad link (+seed), 6 packets out of order, sent
+ * twice, delayed and marked, congestion control on (+seed). run.sh runs them all.
  */
 
 `timescale 1ns / 1ps
 
-// +show: every packet on the link, IPv4 only
+// +show: every packet on the link
 module link_monitor (
     input wire         clk,
     input wire         xfer,
     input wire         last,
     input wire         drop,
+    input wire         hold,
+    input wire         dup,
     input wire [511:0] d
 );
+wire v6 = d[7:4] == 4'd6;
+wire [127:0] b = v6 ? d[48*8 +: 128] : d[28*8 +: 128];
 bit show;
 initial show = $test$plusargs("show");
 logic first = 1'b1;
 always @(posedge clk) if (xfer) begin
     first <= last;
-    if (show && first) $display("  %0t -> %0d op %h qp %0d psn %h aeth %h%s", $realtime, d[19*8 +: 8] - 1, d[28*8 +: 8], d[35*8 +: 8],
-        {d[37*8 +: 8], d[38*8 +: 8], d[39*8 +: 8]}, {d[40*8 +: 8], d[41*8 +: 8], d[42*8 +: 8], d[43*8 +: 8]}, drop ? " LOST" : "");
+    if (show && first) $display("  %0t -> %0d op %h qp %0d psn %h aeth %h%s%s%s", $realtime, (v6 ? d[39*8 +: 8] : d[19*8 +: 8]) - 1,
+        b[0 +: 8], b[7*8 +: 8], {b[9*8 +: 8], b[10*8 +: 8], b[11*8 +: 8]}, {b[12*8 +: 8], b[13*8 +: 8], b[14*8 +: 8], b[15*8 +: 8]},
+        drop ? " LOST" : "", hold ? " HELD" : "", dup ? " COPIED" : "");
 end
 endmodule
 
-bind telconic_loop_link link_monitor mon_inst (.clk(clk), .xfer(xfer), .last(s_axis.tlast), .drop(drop), .d(s_axis.tdata));
+bind telconic_loop_link link_monitor mon_inst (.clk(clk), .xfer(xfer), .last(s_axis.tlast), .drop(drop), .hold(hold), .dup(dup), .d(s_axis.tdata));
+
+// the output of the link: a beat that waits does not change, every packet comes out whole
+module link_check (
+    input wire         clk,
+    input wire         rst,
+    input wire         s_first,     // a packet that is not dropped comes in
+    input wire         s_copy,
+    input wire         valid,
+    input wire         ready,
+    input wire [576:0] m
+);
+logic         wait_reg = 1'b0;
+logic [576:0] m_reg;
+logic         first = 1'b1;
+int           n_in = 0, n_out = 0;
+int           sum_in = 0, sum_out = 0, beats = 0;
+always @(posedge clk) begin
+    wait_reg <= valid && !ready && !rst;
+    m_reg <= m;
+    if (wait_reg && !rst && (!valid || m != m_reg)) begin
+        $display("ERROR at %0t: the output of the link changed while it waited", $realtime);
+        tb_telconic_loop.errors++;
+    end
+    if (s_first) n_in <= n_in + 1 + int'(s_copy);
+    if (valid && ready) begin
+        first <= m[576];
+        beats <= first ? 1 : beats + 1;
+        // the IP length gives the number of beats
+        if (first) sum_in <= m[7:4] == 6 ? {m[4*8 +: 8], m[5*8 +: 8]} + 40 : {m[2*8 +: 8], m[3*8 +: 8]};
+        if (m[576]) begin
+            automatic int len = !first ? sum_in : m[7:4] == 6 ? {m[4*8 +: 8], m[5*8 +: 8]} + 40 : {m[2*8 +: 8], m[3*8 +: 8]};
+            n_out <= n_out + 1;
+            if ((first ? 1 : beats + 1) != (len + 63)/64) begin
+                $display("ERROR at %0t: packet of %0d bytes with %0d beats", $realtime, len, first ? 1 : beats + 1);
+                tb_telconic_loop.errors++;
+            end
+        end
+    end
+    if (rst) begin
+        first <= 1'b1;
+        n_in <= 0;
+        n_out <= 0;
+    end
+end
+endmodule
+
+bind telconic_loop_link link_check chk_inst (.clk(clk), .rst(rst), .s_first(xfer && first_reg && !drop), .s_copy(dup),
+    .valid(m_axis.tvalid), .ready(m_axis.tready), .m(out_data));
 
 module tb_telconic_loop;
 
@@ -421,20 +475,29 @@ initial begin
         if (!$value$plusargs("seed=%d", seed)) seed = 1;
         dut.node[0].link_inst.lfsr_reg = 32'h1234_5678 ^ (32'(seed) * 32'h9E37_79B1);
         dut.node[1].link_inst.lfsr_reg = 32'h9ABC_DEF1 ^ (32'(seed) * 32'h85EB_CA77);
+        dut.node[0].link_inst.lfsr2_reg = ~dut.node[0].link_inst.lfsr_reg;
+        dut.node[1].link_inst.lfsr2_reg = ~dut.node[1].link_inst.lfsr_reg;
         if (!$value$plusargs("loss=%d", loss)) loss = 7864;
         if (!$value$plusargs("len=%d", len)) len = 64;
         if (!$value$plusargs("packets=%d", packets)) packets = 12000;
         LOG2 = 8;
         wr(TEST + 32'h8, loss);
         wr(TEST + 32'hC, loss);
+        // packets sent twice or held back, probability / 65536
+        if (!$value$plusargs("copy=%d", v)) v = 0;
+        if (!$value$plusargs("hold=%d", w)) w = 0;
+        for (int i = 0; i < 2; i++) wr(TEST + 32'h64 + 32'(4*i), {v[15:0], w[15:0]});
+        if (!$value$plusargs("delay=%d", w)) w = 0;
+        for (int i = 0; i < 2; i++) wr(TEST + 32'h6C + 32'(4*i), {11'd0, 1'($test$plusargs("full") ? 1 : 0), w[3:0], 16'd0});
         for (int n = 0; n < 2; n++) wr(node(n) + 32'h58, {16'd200, 12'd40, 4'd15});
         ring(0, 1, SQ_OP_WRITE, len);
         ring(0, 2, SQ_OP_READ, len);
         ring(1, 4, SQ_OP_READ, len);
+        if ($test$plusargs("both")) ring(1, 3, SQ_OP_WRITE, len);
         // the queues never run empty: a doorbell as soon as there is a free entry
         while (quiet < 200 && errors == e0 && p < packets) begin
-            for (int k = 0; k < 3; k++) begin
-                automatic logic [31:0] b = k == 0 ? node(0) + 32'h1020 : k == 1 ? node(0) + 32'h1040 : node(1) + 32'h1080;
+            for (int k = 0; k < ($test$plusargs("both") ? 4 : 3); k++) begin
+                automatic logic [31:0] b = k == 0 ? node(0) + 32'h1020 : k == 1 ? node(0) + 32'h1040 : k == 2 ? node(1) + 32'h1080 : node(1) + 32'h1060;
                 rd(b + 32'h10, v);
                 wr(b + 32'h0C, 32'(16'(v[15:0] + 16'(1 << LOG2))));
             end
@@ -509,6 +572,83 @@ initial begin
         rd(TEST + 32'h28, drops);
         rd(TEST + 32'h20, v);
         $display("%-4s WRITEs and READs on one QP, bad link: %0d packets, %0d lost (%0t)", errors == e0 ? "ok" : "FAIL", v, drops, $realtime);
+    end
+
+    // all queues from both ends and SENDs, over a link that changes the order
+    if (part == 6) begin
+        automatic int n_in[2], n_out[2];
+        e0 = errors;
+        if (!$value$plusargs("seed=%d", seed)) seed = 1;
+        for (int i = 0; i < 2; i++) begin
+            // 1: nothing is overtaken, all wait. 2: many of all kinds. 3: also lost and damaged
+            wr(TEST + 32'h64 + 32'(4*i), seed == 1 ? 32'h0000_FFFF : 32'h1000_1000);
+            wr(TEST + 32'h6C + 32'(4*i), seed == 1 ? 32'h0018_0000 : 32'h001A_2000);
+            wr(TEST + 32'h8 + 32'(4*i), seed == 3 ? 32'h0400_0400 : 0);
+        end
+        wr(TEST + 32'h10, 0);
+        for (int n = 0; n < 2; n++) begin
+            wr(node(n) + 32'h58, {16'd200, 12'd40, 4'd15});
+            wr(node(n) + 32'h608, 1000);
+            wr(node(n) + 32'h600, 3);
+            pattern(n, 0, SRC, 4*4096, 32'h8000 + 32'(n));
+            pattern(n, 0, DST, 16*4096, 32'h1);
+        end
+        // READs go to the same place as the WRITEs of the other side, so one of a kind per host
+        ring(0, 1, SQ_OP_WRITE, 4096);
+        ring(1, 2, SQ_OP_WRITE, 4096);
+        for (int r = 1; r <= 3; r++) begin
+            wr(node(0) + 32'h102C, 32'(r << LOG2));
+            wr(node(1) + 32'h104C, 32'(r << LOG2));
+            // SENDs between them, every one must arrive once and in order
+            for (int k = 0; k < 6; k++) begin
+                for (int n = 0; n < 2; n++) post_recv(1-n, 3, DST + 'h8000 + k*'h1000, 4096);
+                for (int n = 0; n < 2; n++) post(n, SQ_OP_SEND, 3, SRC + k*64, 0, 1000 + k);
+            end
+            for (int n = 0; n < 2; n++) begin
+                automatic int n_recv = 0, n_sent = 0, n_ring = 0;
+                while (n_recv + n_sent + n_ring < 13 && errors == e0) begin
+                    v = 0;
+                    for (int t = 0; t < 60000 && v == 0; t++) rd(node(n) + 32'h300, v);
+                    if (v == 0) fail($sformatf("host %0d: %0d received, %0d sent, %0d of the queue", n, n_recv, n_sent, n_ring));
+                    else begin
+                        rd(node(n) + 32'h304, v);
+                        rd(node(n) + 32'h308, w);
+                        e = '0;
+                        e[31:0] = v;
+                        if (e.error) fail($sformatf("host %0d: completion %h", n, v));
+                        else if (e.recv) begin
+                            if (w != 32'(1000 + n_recv)) fail($sformatf("message %0d has %0d bytes", n_recv, w));
+                            n_recv++;
+                        end
+                        else if (e.qpn == 3) n_sent++;
+                        else n_ring++;
+                    end
+                end
+                if (n_recv != 6 || n_sent != 6 || n_ring != 1) fail($sformatf("host %0d: %0d received, %0d sent, %0d of the queue", n, n_recv, n_sent, n_ring));
+            end
+        end
+        check("WRITEs to host 1", 1, DST, 4*4096, 32'h8000);
+        check("WRITEs to host 0", 0, DST, 4*4096, 32'h8001);
+        // everything on the link comes out
+        repeat (20000) @(posedge clk);
+        n_in[0] = dut.node[0].link_inst.chk_inst.n_in; n_out[0] = dut.node[0].link_inst.chk_inst.n_out;
+        n_in[1] = dut.node[1].link_inst.chk_inst.n_in; n_out[1] = dut.node[1].link_inst.chk_inst.n_out;
+        for (int i = 0; i < 2; i++) begin
+            if (n_in[i] != n_out[i]) fail($sformatf("link %0d: %0d packets in, %0d out", i, n_in[i], n_out[i]));
+            rd_burst(TEST + 32'h20 + 32'(32*i), 8);
+            $display("     link %0d: %0d packets, %0d lost, %0d damaged, %0d held back, %0d copied, %0d marked", i,
+                buf_r[0], buf_r[2], buf_r[3], buf_r[5], buf_r[6], buf_r[7]);
+            if (buf_r[5] == 0 || (seed != 1 && (buf_r[6] == 0 || buf_r[7] == 0))) fail("nothing happened on the link");
+            w = buf_r[7];
+            rd(node(1-i) + 32'h82C, v);
+            // copies count again, damaged ones too: they are inspected before the ICRC check
+            if (seed == 1 ? v != 0 : v < w) fail($sformatf("host %0d: %0d marks, %0d on the link", 1-i, v, w));
+            rd(node(i) + 32'h80, v);
+            if (v != 0) fail($sformatf("failed QPs %h", v));
+            rd(TEST + 32'h74 + 32'(4*i), v);
+            $display("     link %0d: %0d more lost because it was full", i, v);
+        end
+        $display("%-4s packets out of order, twice, late, marked (%0t)", errors == e0 ? "ok" : "FAIL", $realtime);
     end
 
     if (part == 3) begin

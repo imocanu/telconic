@@ -384,6 +384,30 @@ requests, 178 million packets, 4.3 million of them lost or damaged, no error.
 The AS02MC04 with this fix after place and route: 102,681 LUTs (63%), no more block RAMs, timing
 met with a margin of 0.125 ns.
 
+### Congestion control and packets out of order on the K7-480T
+
+The link between the two RDMA blocks can now also mark packets like a congested switch, hold
+packets back so that others overtake them, and send packets twice. Two new parts of the card
+test use this:
+
+- B1: every mark is counted and answered; each step of the DCQCN rate, down and up, has exactly
+  the calculated value; the rate measured on the link is within 2% of the one that was set, from
+  100 Mbit/s to 10 Gbit/s; after congestion the queues return to full speed.
+- B2: all kinds of requests with up to 100% of the packets delayed or sent twice, and random
+  requests with everything at once: 1.5 million requests, 226,000 packets held back, 247,000 sent
+  twice, no error.
+
+No bug in the RTL was fixed for this, but B2 showed a limit of the core. When it cannot send, it
+soon stops receiving too. If this happens on both sides, and the network between them keeps all
+packets and is full, both wait for each other for good. On the card this took between 4,000 and
+1 million packets, with long packets from both sides and 1 to 20% of them sent twice.
+
+- Without PFC this does not happen: the receive FIFO in `telconic_net_shim` drops packets when it
+  is full, so the other side can send again. The link has the same behaviour as an option now, and
+  B2 uses it.
+- With PFC on both sides the network keeps all packets. The same stop looks possible there. This
+  is not tested yet, see [Known limits](#known-limits).
+
 ## Using it from software
 
 1. Set the local address (IPv4, IPv6 or both), the neighbor entries and, if wanted, the memory
@@ -482,7 +506,8 @@ and which frames go to the NIC core.
 
 `tb/loop/run.sh` tests the design for the K7-480T card (`boards/k7_480t`) before it goes to the
 card: its host memory, the link that loses packets, and work queues that are always full, with
-requests from both sides, and long WRITEs mixed with READs. It takes about four minutes.
+requests from both sides, long WRITEs mixed with READs, and packets out of order, sent twice
+and marked. It takes about six minutes.
 
 On the K7-480T card itself, over JTAG:
 
@@ -506,6 +531,8 @@ This loads the FPGA only; the flash of the card stays as it is. The card needs a
 | `A5` | one QP or the whole link does not answer; new setup afterwards; default timeouts |
 | `A6` | 200 resets, and 200 new setups of one QP, in the middle of traffic |
 | `A7` | random requests, sizes, addresses and losses on 4 QPs from both sides, for `-minutes`. Only runs when it is named. |
+| `B1` | congestion control: marks, CNPs and the time between them, each step of the rate, speed on the link, all queues with marked and lost packets |
+| `B2` | packets out of order, sent twice and up to 0.3 ms late; also with lost, damaged and marked packets; random requests |
 
 A7 prints the seed of a round that fails; `-tests A7 -seed <n> -minutes 0` repeats it.
 
@@ -525,6 +552,11 @@ No network card with telconic has run yet.
   without an error. Only counter 17 shows it.
 - All completions pass through one place. If software does not read queue 0 and it is full,
   the queues in host memory wait too.
+- The core stops receiving when it cannot send for a while. With PFC on both sides
+  (`pfc_en`, off after a reset), two hosts that send a lot to each other could stop for good.
+  Seen on the K7-480T with a link that never drops packets, not tested with PFC itself.
+- With the default settings a rate that was lowered by congestion control ends 1 Mbit/s below
+  the line rate, because of rounding.
 - ACKs wait behind READ data for all QPs, so long READs delay the completion of WRITEs.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - The remote key (`r_key`) of incoming requests is not checked. Any connected host can use

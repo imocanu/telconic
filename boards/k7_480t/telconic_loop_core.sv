@@ -13,7 +13,12 @@
  *     10 write: clear the link counters
  *     14 clock in MHz              18 accesses outside of the memory: host 0, [31:16] host 1
  *     1C build date, 60 git hash
- *     20 + 20*i  link i: packets, beats, dropped, damaged, cycles
+ *     20 + 20*i  link i: packets, beats, dropped, damaged, cycles, held back, copied, marked
+ *     64 + 4*i   link i: [15:0] hold back, [31:16] send a copy later, probability / 65536
+ *     6C + 4*i   link i: [15:0] mark (ECN), probability / 65536, [19:16] log2 of the longest
+ *                delay in cycles of a packet held back or copied, [20] 1: a full link loses
+ *                packets, 0: the sender waits
+ *     74 + 4*i   link i: packets lost because it was full
  *     80 + 20*n  pattern engine of host n:
  *       00 address, 04 bytes, 08 seed, 0C write 1: fill, 2: compare; read: [0] busy
  *       10 rows that differ, 14 first one
@@ -123,6 +128,8 @@ wire sel_mem = !sel_test && addr_reg[23];
 logic        soft_rst_reg = 1'b1;
 logic        node_rst_reg = 1'b1;
 logic [31:0] fault_reg[2] = '{default: '0};
+logic [31:0] late_cfg_reg[2] = '{default: '0};
+logic [31:0] mark_cfg_reg[2] = '{default: '0};
 logic        clear_reg = 1'b0;
 logic [31:0] pat_addr_reg[2] = '{default: '0};
 logic [31:0] pat_len_reg[2] = '{default: '0};
@@ -132,7 +139,7 @@ logic        pat_check_reg = 1'b0;
 logic        test_ack_reg = 1'b0;
 logic [31:0] test_rdata_reg = '0;
 
-wire [31:0] stat[2][5];
+wire [31:0] stat[2][9];
 wire [1:0]  pat_busy;
 wire [31:0] pat_errors[2];
 wire [MEM_AW-1:0] pat_first_bad[2];
@@ -154,6 +161,10 @@ always_ff @(posedge clk) begin
             8'h08: fault_reg[0] <= wdata_reg;
             8'h0C: fault_reg[1] <= wdata_reg;
             8'h10: clear_reg <= 1'b1;
+            8'h64: late_cfg_reg[0] <= wdata_reg;
+            8'h68: late_cfg_reg[1] <= wdata_reg;
+            8'h6C: mark_cfg_reg[0] <= wdata_reg;
+            8'h70: mark_cfg_reg[1] <= wdata_reg;
             8'h80, 8'hA0: pat_addr_reg[pat_sel] <= wdata_reg;
             8'h84, 8'hA4: pat_len_reg[pat_sel] <= wdata_reg;
             8'h88, 8'hA8: pat_seed_reg[pat_sel] <= wdata_reg;
@@ -179,6 +190,15 @@ always_ff @(posedge clk) begin
         8'h28, 8'h48: test_rdata_reg <= stat[link_sel][2];
         8'h2C, 8'h4C: test_rdata_reg <= stat[link_sel][3];
         8'h30, 8'h50: test_rdata_reg <= stat[link_sel][4];
+        8'h34, 8'h54: test_rdata_reg <= stat[link_sel][5];
+        8'h38, 8'h58: test_rdata_reg <= stat[link_sel][6];
+        8'h3C, 8'h5C: test_rdata_reg <= stat[link_sel][7];
+        8'h64: test_rdata_reg <= late_cfg_reg[0];
+        8'h68: test_rdata_reg <= late_cfg_reg[1];
+        8'h6C: test_rdata_reg <= mark_cfg_reg[0];
+        8'h70: test_rdata_reg <= mark_cfg_reg[1];
+        8'h74: test_rdata_reg <= stat[0][8];
+        8'h78: test_rdata_reg <= stat[1][8];
         8'h80, 8'hA0: test_rdata_reg <= pat_addr_reg[pat_sel];
         8'h84, 8'hA4: test_rdata_reg <= pat_len_reg[pat_sel];
         8'h88, 8'hA8: test_rdata_reg <= pat_seed_reg[pat_sel];
@@ -193,6 +213,8 @@ always_ff @(posedge clk) begin
         soft_rst_reg <= 1'b1;
         test_ack_reg <= 1'b0;
         fault_reg <= '{default: '0};
+        late_cfg_reg <= '{default: '0};
+        mark_cfg_reg <= '{default: '0};
     end
 end
 
@@ -333,12 +355,21 @@ for (genvar n = 0; n < 2; n++) begin : node
         .m_axis(rx[1-n]),
         .drop_p(fault_reg[n][15:0]),
         .bad_p(fault_reg[n][31:16]),
+        .hold_p(late_cfg_reg[n][15:0]),
+        .dup_p(late_cfg_reg[n][31:16]),
+        .mark_p(mark_cfg_reg[n][15:0]),
+        .delay_log2(mark_cfg_reg[n][19:16]),
+        .drop_full(mark_cfg_reg[n][20]),
         .clear(clear_reg),
         .stat_pkts(stat[n][0]),
         .stat_beats(stat[n][1]),
         .stat_dropped(stat[n][2]),
         .stat_damaged(stat[n][3]),
-        .stat_cycles(stat[n][4])
+        .stat_cycles(stat[n][4]),
+        .stat_held(stat[n][5]),
+        .stat_copied(stat[n][6]),
+        .stat_marked(stat[n][7]),
+        .stat_full(stat[n][8])
     );
 end
 

@@ -19,17 +19,20 @@
 #   A5      dead connections: errors, then a new setup
 #   A6      reset and new QP setup in the middle of traffic, 200 times each
 #   A7      random requests, for a long time
+#   B1      congestion control: marks, CNPs, each step of the rate, speed on the link
+#   B2      packets out of order, sent twice and late
 #
 # Ends with a table and PASS, or with an error. The registers are described in
-# telconic_loop_core.sv and docs/RDMA.md. The tests A1 to A7 are in loop_tests_a.tcl.
+# telconic_loop_core.sv and docs/RDMA.md. The tests A1 to A7 are in loop_tests_a.tcl,
+# B1 and B2 in loop_tests_b.tcl.
 # tb/loop does the steps of the basic test in simulation, tb/rdma has tests like the others.
 
 set file ""
 set seconds 10
 set minutes 10
 set seed0 1
-set ids {basic A1 A2 A3 A4 A5 A6 A7}
-set tests {basic A1 A2 A3 A4 A5 A6}
+set ids {basic A1 A2 A3 A4 A5 A6 A7 B1 B2}
+set tests {basic A1 A2 A3 A4 A5 A6 B1 B2}
 foreach {opt val} $argv {
     switch -- $opt {
         -load    { set file [file normalize $val] }
@@ -190,6 +193,7 @@ proc start_up {version} {
     wr [expr {$::TEST + 4}] 0
     after 10
     wr [expr {$::TEST + 0x08}] 0 0 0
+    wr [expr {$::TEST + 0x64}] 0 0 0 0
     foreach n {0 1} {
         wr [node $n 0x10] [expr {$version == 4 ? 1 : 2}]
         if {$version == 4} { wr [node $n 0x14] [lindex [ip_words $n] 0] } else { wr [node $n 0x30] {*}[ip_words $n] }
@@ -402,7 +406,7 @@ proc test_basic {} {
     puts [format "       %.1f Gbit/s of data at %d MHz" [expr {1024*4096*8.0*$::mhz/$cycles/1000}] $::mhz]
 }
 
-source [file join [file dirname [file normalize [info script]]] loop_tests_a.tcl]
+foreach g {a b} { source [file join [file dirname [file normalize [info script]]] loop_tests_$g.tcl] }
 
 # --- run -----------------------------------------------------------------------
 
