@@ -181,11 +181,12 @@ proc test_B1 {} {
         cc 0 k 65535
         lassign [cc_state 0 1] rc rt a
         if {$a > 256} { fail "alpha is still $a" }
-        # the timer for the rate may have run out
-        set s [model_cnp [list $rc $rt $a]]
+        # the timer for the rate (65 ms) may have run out before the read, or after it
+        set s [lrange [model_cnp [list $rc $rt $a]] 0 1]
+        set late [lrange [model_cnp [lrange [model_up [list $rc $rt $a 0 0] timer 25000 40 100 5] 0 2]] 0 1]
         one_cnp 1
         lassign [cc_state 0 1] rc2 rt2 a2
-        expect "rate after a CNP with alpha $a" "$rc2 $rt2" [lrange $s 0 1]
+        if {[list $rc2 $rt2] ni [list $s $late]} { fail "rate after a CNP with alpha $a: $rc2 $rt2, expected $s or $late" }
         if {$a2 < $a + 3 || $a2 > $a + 4} { fail "alpha went from $a to $a2" }
     }
 
