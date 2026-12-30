@@ -3,7 +3,8 @@
  * Bench of telconic_loop_core: the same steps as boards/k7_480t/loop_test.tcl, through the
  * same AXI4 port. +ip=1: over IPv6. +part=N: 0 memory and single requests, 1 work queues,
  * 2 work queues with a bad link, 3 bad address and reset,
- * 4 WRITE and READ from both ends with a bad link (+seed: which packets are lost). run.sh runs them all.
+ * 4 WRITE and READ from both ends with a bad link (+seed: which packets are lost),
+ * 5 long WRITEs and READs on one QP with a bad link (+seed). run.sh runs them all.
  */
 
 `timescale 1ns / 1ps
@@ -462,6 +463,52 @@ initial begin
         rd(node(1) + 32'h80, w);
         if (v != 0 || w != 0) fail($sformatf("failed QPs %h, %h", v, w));
         $display("%-4s WRITE and READ from both ends, bad link: %0d packets (%0t)", errors == e0 ? "ok" : "FAIL", p, $realtime);
+    end
+
+    // WRITEs of three packets and READs, in turn on QP 1 of host 0. A repeated READ often arrives
+    // between the packets of a WRITE; the rest of the WRITE must still go to the right place.
+    if (part == 5) begin
+        automatic logic [255:0] entry;
+        automatic logic [31:0] a;
+        e0 = errors;
+        if (!$value$plusargs("seed=%d", seed)) seed = 1;
+        dut.node[0].link_inst.lfsr_reg = 32'h1234_5678 ^ (32'(seed) * 32'h9E37_79B1);
+        dut.node[1].link_inst.lfsr_reg = 32'h9ABC_DEF1 ^ (32'(seed) * 32'h85EB_CA77);
+        wr(TEST + 32'h8, 32'd3000);
+        wr(TEST + 32'hC, 32'd3000);
+        for (int n = 0; n < 2; n++) wr(node(n) + 32'h58, {16'd200, 12'd40, 4'd15});
+        for (int k = 0; k < 64; k++) begin
+            a = 32'((k/2)%4) * (k%2 ? 32'h1000 : 32'h3000);
+            entry = k%2 ? {32'd0, 32'h1000, 64'(SRC + a), 64'(DST + a), 32'd0, 23'd0, k == 63, 3'd0, SQ_OP_READ}
+                : {32'd0, 32'h3000, 64'(DST + a), 64'(SRC + a), 32'd0, 23'd0, 1'b0, 3'd0, SQ_OP_WRITE};
+            for (int i = 0; i < 8; i++) buf_w[(k%32)*8 + i] = entry[i*32 +: 32];
+            if (k%32 == 31) wr_burst(memory(0, 32'h2000 + 32'(32*(k-31))), 256);
+        end
+        wr(node(0) + 32'h1020, 32'h2000);
+        wr(node(0) + 32'h1024, 0);
+        wr(node(0) + 32'h1028, {1'b1, 27'd0, 4'd6});
+        pattern(0, 0, SRC, 'hC000, 32'h7000);
+        pattern(1, 0, SRC, 'hC000, 32'h7001);
+        // nothing may be written here
+        pattern(1, 0, 0, 'h10000, 32'h7002);
+        for (int r = 1; r <= 6 && errors == e0; r++) begin
+            pattern(1, 0, DST, 'hC000, 32'h1);
+            pattern(0, 0, DST, 'hC000, 32'h1);
+            wr(node(0) + 32'h102C, 32'(64*r));
+            v = 0;
+            for (int t = 0; t < 60000 && v == 0; t++) rd(node(0) + 32'h300, v);
+            if (v == 0) fail("no completion");
+            rd(node(0) + 32'h304, v);
+            e = '0;
+            e[31:0] = v;
+            if (e.error) fail($sformatf("completion %h", v));
+            check($sformatf("pass %0d: WRITEs", r), 1, DST, 'hC000, 32'h7000);
+            check($sformatf("pass %0d: READs", r), 0, DST, 'h4000, 32'h7001);
+            check($sformatf("pass %0d: memory from address 0", r), 1, 0, 'h10000, 32'h7002);
+        end
+        rd(TEST + 32'h28, drops);
+        rd(TEST + 32'h20, v);
+        $display("%-4s WRITEs and READs on one QP, bad link: %0d packets, %0d lost (%0t)", errors == e0 ? "ok" : "FAIL", v, drops, $realtime);
     end
 
     if (part == 3) begin
