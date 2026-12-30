@@ -80,7 +80,7 @@ loop runs in a real FPGA on the K7-480T card ([docs/RDMA.md](docs/RDMA.md#tests)
 - 4096-byte path MTU, up to 4 queue pairs. One IPv4 and one IPv6 address.
 - The ICRC logic handles up to 32 Gbit/s in each direction, for both ports together.
 - On the AS02MC04 the design uses 63% of the LUTs and meets timing, with little margin
-  (0.177 ns).
+  (0.125 ns).
 - Software must use the registers directly (`rtl/rdma/telconic_rdma_regs.sv`); the Linux
   driver does not support RDMA yet.
 
