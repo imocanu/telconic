@@ -14,4 +14,4 @@ set top         telconic_k7_480t
 set bitstream   1
 set sources     [glob $board_dir/*.sv]
 set ip_scripts  [list $board_dir/jtag_axi_0.tcl]
-set constraints [list $board_dir/board.xdc]
+set constraints [concat [list $board_dir/board.xdc $board_dir/loop_net.tcl] $cdc_constraints]

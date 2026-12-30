@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Tests B1 and B2 of the loop test on the K7-480T card, see loop_test.tcl. They use the
+# Tests B1, B2 and B5 of the loop test on the K7-480T card, see loop_test.tcl. They use the
 # helpers of loop_tests_a.tcl.
 
 # --- link ------------------------------------------------------------------------
@@ -389,4 +389,178 @@ proc test_B2 {} {
         }
     }
     puts "       $::soak_requests requests, $::soak_held packets held back, $::soak_copied sent twice, $::soak_full lost on a full link"
+}
+
+# --- B5: Ethernet and the network blocks ------------------------------------------------------
+
+# Like start_up, with the network blocks in the path. Options: obey 1: the wire obeys pause
+# requests, pfc 1: the receivers send them, vlan 1: tags, and only this VLAN is accepted,
+# nic: gap between other frames in units of 16 cycles, -1 none
+proc net_up {version args} {
+    array set o {obey 0 pfc 0 vlan 0 nic -1}
+    array set o $args
+    # nothing moves yet: the change of the path is not in the middle of a packet
+    start_up $version; late_off
+    set ::net_ctrl [expr {1 | $o(obey) << 1}]
+    wr [expr {$::TEST + 0xc0}] $::net_ctrl
+    foreach n {0 1} {
+        set peer [expr {1 - $n}]
+        # MAC 02:00:c0:de:00:0n
+        wr [node $n 0x18] [expr {0xc0de0000 + $n}] 0x0200
+        neighbor $n 1
+        wr [node $n 0x40] [expr {$o(vlan) ? 0x35123 : 0}]
+        # DSCP 26, ECT(0)
+        wr [node $n 0x44] [expr {0x1a019a}]
+        wr [node $n 0x50] [expr {$o(pfc) ? 0xb : 0}]
+    }
+    after 1
+    if {$o(nic) >= 0} { nic_frames $o(nic) }
+}
+proc neighbor {n valid} {
+    set peer [expr {1 - $n}]
+    wr [node $n [expr {0x400 + 32*5}]] {*}[ip_words $peer] [expr {0xc0de0000 + $peer}] [expr {$valid << 31 | ($::ipv == 6) << 30 | 0x0200}]
+}
+# other frames from both sides; -1 stops them
+proc nic_frames {gap} {
+    set ::net_ctrl [expr {$::net_ctrl & 3 | ($gap >= 0 ? 0xc | $gap << 8 : 0)}]
+    wr [expr {$::TEST + 0xc0}] $::net_ctrl
+}
+proc slow {cycles} { foreach n {0 1} { wr [expr {$::TEST + 0xc4 + 4*$n}] $cycles } }
+proc bad_fcs {p} { foreach i {0 1} { wr [expr {$::TEST + 0xcc + 4*$i}] [expr {int(round(65535*$p))}] } }
+
+# {RoCE frames, bad ones, other frames, underruns, cycles with a pause request, cycles paused,
+#  NIC frames sent, received, wrong, completed}
+proc wire_stat {i} { rd [expr {$::TEST + 0x100 + 0x40*$i}] 10 }
+
+# after all traffic: other frames complete and right, bad RoCE frames counted
+proc check_net {what} {
+    nic_frames -1
+    after 5
+    foreach i {0 1} {
+        lassign [wire_stat $i] roce bad nic holes req paused sent received wrong completed
+        expect "$what, wire $i: frames with a hole" $holes 0
+        expect "$what, wire $i: other frames on the wire, received, wrong, completed" "$nic $received $wrong $completed" "$sent $sent 0 $sent"
+        expect "$what, wire $i: bad RoCE frames counted" [counter [expr {1 - $i}] 19] $bad
+        expect "$what: failed QPs of host $i" [rd [node $i 0x80]] 0
+        incr ::net_roce $roce
+        incr ::net_other $sent
+    }
+}
+proc overflows {} { expr {[counter 0 18] + [counter 1 18]} }
+
+proc test_B5 {} {
+    set ::net_roce 0; set ::net_other 0
+    foreach {v vlan} {4 0  6 0  4 1  6 1} {
+        section "IPv$v[expr {$vlan ? ", VLAN" : ""}]: all requests on all QPs, other frames at the same time" {
+            net_up $v vlan $vlan nic 0
+            foreach qp {1 2 3 4} { works "network" $qp }
+            foreach len {0 1 2 5 64 1000 4097 20000} {
+                foreach n {0 1} {
+                    set o [expr {1 - $n}]
+                    post_recv $o 2 $::WDST 20000
+                    post $n SEND_IMM 2 $::SRC 0 $len [expr {1000 + $len}]
+                    expect_recv "SEND of $len bytes" $o 2 $len [expr {1000 + $len}]
+                    expect_cq "SEND of $len bytes" $n 2
+                }
+            }
+            check_net "requests"
+            expect "frames lost" [overflows] 0
+        }
+    }
+
+    section "no neighbor, wrong VLAN: nothing arrives, then it works again" {
+        net_up 4 vlan 1
+        retry 2 20 20
+        neighbor 0 0
+        set c [lindex [wire_stat 0] 0]
+        post 0 WRITE 1 $::SRC $::WDST 64
+        expect_cq "WRITE without a neighbor" 0 1 2
+        expect "frames without a neighbor" [expr {[lindex [wire_stat 0] 0] - $c}] 0
+        if {![counter 0 2]} { fail "missing neighbor not counted" }
+        neighbor 0 1
+        renew 1
+        works "neighbor again" 1
+        # the other side accepts another VLAN: the frames go to its NIC side
+        wr [node 1 0x40] 0x35124
+        set c [counter 1 0]
+        post 0 WRITE 2 $::SRC $::WDST 64
+        expect_cq "WRITE with the wrong VLAN" 0 2 2
+        expect "RoCE packets with the wrong VLAN" [expr {[counter 1 0] - $c}] 0
+        wr [node 1 0x40] 0x35123
+        renew 2
+        works "VLAN again" 2
+    }
+
+    foreach {v fcs nic} {4 0 -1  6 0 -1  4 0 40  6 0 40  4 0.01 40  6 0.01 40} {
+        section "IPv$v: all queues, [expr {100*$fcs}]% of the frames with a wrong FCS[expr {$nic >= 0 ? ", other frames" : ""}]" {
+            net_up $v nic $nic
+            retry 15 400 1600
+            bad_fcs $fcs
+            start_rings
+            run_rings "network" 4 [expr {3000 + $v}] 2
+            check_net "all queues"
+            if {!$fcs} { expect "frames lost" [overflows] 0 }
+            if {$fcs && ![counter 0 19]} { fail "no bad frame" }
+        }
+    }
+
+    section "speed of WRITEs in one direction" {
+        set speeds {}
+        foreach v {4 6} {
+            net_up $v
+            ring 0 1 WRITE 0 4096 4
+            fill 0 $::SRC 16384 77
+            link_clear
+            wr [node 0 0x102c] 1024
+            completion "speed" 0 1
+            check "speed" 1 $::WDST 16384 77
+            set gbit [expr {1024*4096*8.0*$::mhz/[lindex [link_stat 0] 4]/1000}]
+            lappend speeds [format %.2f $gbit]
+            # 10 Gbit/s: 4096 of about 4200 bytes are data
+            if {$gbit < 9.6 || $gbit > 9.9} { fail "[format %.2f $gbit] Gbit/s of data" }
+        }
+    }
+    puts "       $speeds Gbit/s of data (IPv4, IPv6) on 10 Gbit/s"
+
+    # 50 cycles for each beat of 64 bytes: 1 Gbit/s
+    foreach {v obey pfc what} {
+        4 0 0 "without flow control"  6 0 0 "without flow control"
+        4 0 1 "the sender ignores pause requests"
+        4 1 1 "with flow control"     6 1 1 "with flow control"
+    } {
+        section "IPv$v: slow receivers, $what" {
+            net_up $v obey $obey pfc $pfc nic 40
+            retry 15 4000 8000
+            start_rings
+            slow 50
+            run_rings "slow receivers" 3 [expr {4000 + $v}] 1
+            set lost [overflows]
+            set ask [lindex [wire_stat 0] 4]
+            set paused [expr {[lindex [wire_stat 0] 5] + [lindex [wire_stat 1] 5]}]
+            check_net "slow receivers"
+            if {($lost == 0) != ($obey && $pfc)} { fail "$lost frames lost" }
+            if {($ask > 0) != $pfc || ($paused > 0) != $obey} { fail "$ask cycles with a pause request, $paused cycles paused" }
+            # full speed again
+            slow 0
+            foreach qp {1 2 3 4} { works "fast again" $qp }
+        }
+    }
+
+    # Copies together with flow control are not here: they can stop both sides for good, see
+    # "Known limits" in docs/RDMA.md.
+    foreach {v pfc copy hold loss} {4 1 0 0 0  6 1 0 0 0.01  4 1 0 0 0.05  4 0 0.1 0 0  6 0 0.05 0.05 0.01} {
+        section "IPv$v, full load from both sides, flow control [expr {$pfc ? "on" : "off"}]: [expr {100*$copy}]% twice, [expr {100*$hold}]% held back, [expr {100*$loss}]% lost" {
+            net_up $v obey $pfc pfc $pfc nic 40
+            retry 15 100 400
+            start_rings
+            loss $loss $loss
+            array set ::late_cfg [list hold $hold copy $copy delay 9 full 0]
+            late_write
+            run_rings "full load" 5 [expr {5000 + $v}] 2
+            set lost [overflows]
+            check_net "full load"
+            if {$pfc} { expect "frames lost" $lost 0 }
+        }
+    }
+    puts "       $::net_roce RoCE frames, $::net_other other frames"
 }

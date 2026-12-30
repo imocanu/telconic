@@ -405,8 +405,28 @@ packets and is full, both wait for each other for good. On the card this took be
 - Without PFC this does not happen: the receive FIFO in `telconic_net_shim` drops packets when it
   is full, so the other side can send again. The link has the same behaviour as an option now, and
   B2 uses it.
-- With PFC on both sides the network keeps all packets. The same stop looks possible there. This
-  is not tested yet, see [Known limits](#known-limits).
+- With PFC on both sides the network keeps all packets, and the same stop can happen: see the
+  next section.
+
+### Ethernet between the two ends on the K7-480T
+
+The loop test can now put the real network block, `telconic_net_shim`, at both ends, with a
+10 Gbit/s Ethernet wire between them on its own clock (156.25 MHz). The wire can damage frames
+and obey PFC pause requests. Frames that are not RoCE run at the same time, take the way of the
+NIC core, and are checked byte by byte. The new part B5 of the card test uses this.
+
+- All requests work over IPv4 and IPv6, with and without VLAN tags. Every other frame arrives
+  unchanged and in order. A missing neighbor entry or a wrong VLAN stops only the QP that needs it.
+- WRITEs in one direction carry 9.7 Gbit/s of data on 10 Gbit/s.
+- Slow receivers without PFC: the receive FIFO drops packets, they are repeated, the data is
+  right. With PFC and a sender that obeys it, no packet is lost.
+
+The stop found by B2 also happens with PFC on both sides, but only when packets arrive twice.
+Lost and damaged frames, very short timeouts and slow receivers did not cause it, in 8 to 10
+seconds of full load each. The bug is not fixed.
+
+The clock of the wire comes from the same oscillator as the other clock, so this is not a full
+test of the clock crossings.
 
 ## Using it from software
 
@@ -507,7 +527,8 @@ and which frames go to the NIC core.
 `tb/loop/run.sh` tests the design for the K7-480T card (`boards/k7_480t`) before it goes to the
 card: its host memory, the link that loses packets, and work queues that are always full, with
 requests from both sides, long WRITEs mixed with READs, and packets out of order, sent twice
-and marked. It takes about six minutes.
+and marked, and the network blocks with other frames, slow receivers and PFC. It takes about
+eight minutes.
 
 On the K7-480T card itself, over JTAG:
 
@@ -533,6 +554,7 @@ This loads the FPGA only; the flash of the card stays as it is. The card needs a
 | `A7` | random requests, sizes, addresses and losses on 4 QPs from both sides, for `-minutes`. Only runs when it is named. |
 | `B1` | congestion control: marks, CNPs and the time between them, each step of the rate, speed on the link, all queues with marked and lost packets |
 | `B2` | packets out of order, sent twice and up to 0.3 ms late; also with lost, damaged and marked packets; random requests |
+| `B5` | Ethernet and the network blocks: VLAN, neighbors, frames of the NIC, wrong FCS, slow receivers with and without PFC, speed |
 
 A7 prints the seed of a round that fails; `-tests A7 -seed <n> -minutes 0` repeats it.
 
@@ -552,9 +574,12 @@ No network card with telconic has run yet.
   without an error. Only counter 17 shows it.
 - All completions pass through one place. If software does not read queue 0 and it is full,
   the queues in host memory wait too.
-- The core stops receiving when it cannot send for a while. With PFC on both sides
-  (`pfc_en`, off after a reset), two hosts that send a lot to each other could stop for good.
-  Seen on the K7-480T with a link that never drops packets, not tested with PFC itself.
+- The core stops receiving when it cannot send for a while. If both sides use PFC and obey it,
+  two hosts that send a lot to each other can stop for good. On the K7-480T this needed packets
+  that arrive twice, which is rare in a real network. A reset of the RDMA block ends it.
+- PFC on the AS02MC04 works in one direction only: the card asks others to pause (`pfc_en`, off
+  after a reset), but its MAC ignores pause requests from others (`cfg_rx_pfc_en` is 0). So two
+  of these cards cannot stop each other as above, but a slow receiver still loses packets.
 - With the default settings a rate that was lowered by congestion control ends 1 Mbit/s below
   the line rate, because of rounding.
 - ACKs wait behind READ data for all QPs, so long READs delay the completion of WRITEs.

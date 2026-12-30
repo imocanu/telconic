@@ -54,12 +54,40 @@ mmcm_inst (
 
 BUFG bufg_inst (.I(clk_mmcm), .O(clk));
 
+// 156.25 MHz for the Ethernet side of the network blocks: 64 bits for 10 Gbit/s
+wire net_fb, net_mmcm, net_clk, net_locked;
+
+MMCME2_BASE #(
+    .CLKIN1_PERIOD(20.0),
+    .CLKFBOUT_MULT_F(25.0),
+    .CLKOUT0_DIVIDE_F(8.0)
+)
+net_mmcm_inst (
+    .CLKIN1(clk_in),
+    .CLKFBIN(net_fb),
+    .CLKFBOUT(net_fb),
+    .CLKFBOUTB(),
+    .CLKOUT0(net_mmcm),
+    .CLKOUT0B(),
+    .CLKOUT1(), .CLKOUT1B(),
+    .CLKOUT2(), .CLKOUT2B(),
+    .CLKOUT3(), .CLKOUT3B(),
+    .CLKOUT4(), .CLKOUT5(), .CLKOUT6(),
+    .LOCKED(net_locked),
+    .PWRDWN(1'b0),
+    .RST(1'b0)
+);
+
+BUFG net_bufg_inst (.I(net_mmcm), .O(net_clk));
+
+wire all_locked = locked && net_locked;
+
 (* ASYNC_REG = "TRUE" *)
 logic [3:0] rst_sync_reg = '1;
 logic       rst_reg = 1'b1;
 
-always_ff @(posedge clk or negedge locked) begin
-    if (!locked) rst_sync_reg <= '1;
+always_ff @(posedge clk or negedge all_locked) begin
+    if (!all_locked) rst_sync_reg <= '1;
     else rst_sync_reg <= {rst_sync_reg[2:0], 1'b0};
 end
 
@@ -122,6 +150,7 @@ telconic_loop_core #(
 core_inst (
     .clk(clk),
     .rst(rst_reg),
+    .net_clk(net_clk),
     .s_axi_awaddr(awaddr),
     .s_axi_awlen(awlen),
     .s_axi_awvalid(awvalid),
