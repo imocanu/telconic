@@ -42,7 +42,7 @@ compile tb
 compile tb_short -d SHORT_LINK
 # IPv4 and IPv6, every part in its own directory, all at the same time
 # part 4 with the loss patterns that once stopped the core soonest
-runs=$(echo {4,6}-{0,1,2,3} {4,6}-4-{5,9,11,14} {4,6}-5-{1,2,3} {4,6}-{6,7}-{1,2,3} {4,6}-short-{3,4})
+runs=$(echo {4,6}-{0,1,2,3} {4,6}-4-{5,9,11,14} {4,6}-5-{1,2,3} {4,6}-6-{1,2,3,4,5} {4,6}-7-{1,2,3} {4,6}-short-{3,4})
 for r in $runs; do
     rm -rf "run$r"
     mkdir "run$r"

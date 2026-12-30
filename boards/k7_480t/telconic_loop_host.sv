@@ -4,7 +4,8 @@
  *
  * Takes the place of the PCIe DMA engine and the memory of the computer: 2**MEM_AW rows of
  * 64 bytes in block RAM, any byte alignment on the host side. One DMA read and one DMA
- * write run at a time. Accesses outside of the memory are counted and not done.
+ * write run at a time. Accesses outside of the memory are counted and not done. The memory
+ * can be slow: every transfer starts after a random time, and some after a long one.
  *
  * Staging RAM of the RDMA block: two segments of 32 bytes. telconic_dma_client is always
  * ready there, and its descriptors start at a row of the staging RAM.
@@ -18,7 +19,8 @@
 `default_nettype none
 
 module telconic_loop_host #(
-    parameter int MEM_AW = 12
+    parameter int MEM_AW = 12,
+    parameter logic [31:0] LFSR_INIT = 32'h1
 )
 (
     input  wire logic         clk,
@@ -57,7 +59,18 @@ module telconic_loop_host #(
     output wire logic [31:0]          pat_errors,
     output wire logic [MEM_AW-1:0]    pat_first_bad,
 
-    output wire logic [15:0]          bad_access
+    output wire logic [15:0]          bad_access,
+
+    /*
+     * Slow memory: a read waits less than 2**rd_wait_log2 cycles, a write less than
+     * 2**wr_wait_log2 (0: no wait). With the probability stall_p / 65536 a transfer waits
+     * 2**stall_log2 cycles instead (up to 2**20).
+     */
+    input  wire logic [3:0]           rd_wait_log2,
+    input  wire logic [3:0]           wr_wait_log2,
+    input  wire logic [4:0]           stall_log2,
+    input  wire logic [15:0]          stall_p,
+    output wire logic [31:0]          stat_stalls
 );
 
 localparam int LEN_W = 20;
@@ -96,10 +109,33 @@ logic [15:0] bad_access_reg = '0;
 assign bad_access = bad_access_reg;
 
 // ---------------------------------------------------------------------------
+// Time before a transfer
+// ---------------------------------------------------------------------------
+
+logic [31:0] lfsr_reg = LFSR_INIT;
+logic [31:0] stat_stalls_reg = '0;
+logic [20:0] rd_delay_reg = '0, wr_delay_reg = '0;
+
+wire rd_stall = lfsr_reg[15:0] < stall_p;
+wire wr_stall = lfsr_reg[31:16] < stall_p;
+wire [20:0] rd_delay = rd_stall ? 21'd1 << stall_log2 : 21'(lfsr_reg[30:16]) & ((21'd1 << rd_wait_log2) - 21'd1);
+wire [20:0] wr_delay = wr_stall ? 21'd1 << stall_log2 : 21'(lfsr_reg[14:0]) & ((21'd1 << wr_wait_log2) - 21'd1);
+
+assign stat_stalls = stat_stalls_reg;
+
+always_ff @(posedge clk) begin
+    lfsr_reg <= {lfsr_reg[30:0], lfsr_reg[31] ^ lfsr_reg[21] ^ lfsr_reg[1] ^ lfsr_reg[0]};
+    stat_stalls_reg <= stat_stalls_reg
+        + 32'(rd_stall && dma_rd_desc_req.req_valid && dma_rd_desc_req.req_ready)
+        + 32'(wr_stall && dma_wr_desc_req.req_valid && dma_wr_desc_req.req_ready);
+    if (rst) stat_stalls_reg <= '0;
+end
+
+// ---------------------------------------------------------------------------
 // DMA read: memory -> staging RAM. Rows r and r+1 of the memory, shifted, give row r.
 // ---------------------------------------------------------------------------
 
-typedef enum logic [1:0] {RD_IDLE, RD_RUN, RD_DRAIN, RD_STS} rd_state_t;
+typedef enum logic [2:0] {RD_IDLE, RD_WAIT, RD_RUN, RD_DRAIN, RD_STS} rd_state_t;
 rd_state_t         rd_state_reg = RD_IDLE;
 logic [MEM_AW-1:0] rd_row_reg = '0;       // next row of the memory
 logic [LEN_W-6:0]  rd_left_reg = '0;      // reads to issue, without this one
@@ -145,7 +181,12 @@ always_ff @(posedge clk) begin
             rd_first_reg <= 1'b1;
             rd_wait_reg <= '0;
             if (dma_rd_desc_req.req_valid)
-                rd_state_reg <= rd_req_bad || dma_rd_desc_req.req_len == 0 ? RD_STS : RD_RUN;
+                rd_state_reg <= rd_req_bad || dma_rd_desc_req.req_len == 0 ? RD_STS : rd_delay != 0 ? RD_WAIT : RD_RUN;
+            rd_delay_reg <= rd_delay;
+        end
+        RD_WAIT: begin
+            rd_delay_reg <= rd_delay_reg - 1;
+            if (rd_delay_reg == 1) rd_state_reg <= RD_RUN;
         end
         RD_RUN: begin
             rd_first_reg <= 1'b0;
@@ -201,7 +242,7 @@ assign dma_rd_desc_sts.sts_valid = rd_state_reg == RD_STS;
 // DMA write: staging RAM -> memory. Rows k-1 and k of the RAM give row k.
 // ---------------------------------------------------------------------------
 
-typedef enum logic [1:0] {WR_IDLE, WR_RUN, WR_DRAIN, WR_STS} wr_state_t;
+typedef enum logic [2:0] {WR_IDLE, WR_WAIT, WR_RUN, WR_DRAIN, WR_STS} wr_state_t;
 wr_state_t         wr_state_reg = WR_IDLE;
 logic [9:0]        wr_src_reg = '0;
 logic [LEN_W-6:0]  wr_left_reg = '0;      // RAM rows to read, without this one
@@ -254,7 +295,12 @@ always_ff @(posedge clk) begin
             wr_bad_reg <= wr_req_bad;
             wr_prev_reg <= '0;
             if (dma_wr_desc_req.req_valid)
-                wr_state_reg <= wr_req_bad || dma_wr_desc_req.req_len == 0 ? WR_STS : WR_RUN;
+                wr_state_reg <= wr_req_bad || dma_wr_desc_req.req_len == 0 ? WR_STS : wr_delay != 0 ? WR_WAIT : WR_RUN;
+            wr_delay_reg <= wr_delay;
+        end
+        WR_WAIT: begin
+            wr_delay_reg <= wr_delay_reg - 1;
+            if (wr_delay_reg == 1) wr_state_reg <= WR_RUN;
         end
         WR_RUN: if (&dma_ram_rd.rd_cmd_ready) begin
             wr_src_reg <= wr_src_reg + 1;

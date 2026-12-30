@@ -5,7 +5,8 @@
  * 2 work queues with a bad link, 3 bad address and reset,
  * 4 WRITE and READ from both ends with a bad link (+seed: which packets are lost),
  * 5 long WRITEs and READs on one QP with a bad link (+seed), 6 packets out of order, sent
- * twice, delayed and marked, congestion control on (+seed), 7 through the network blocks
+ * twice, delayed and marked, congestion control on (+seed; 4 slow memories and a link that
+ * stops, 5 all of it), 7 through the network blocks
  * (+seed: 1 bad FCS, 2 slow receiver, 3 the same with flow control). run.sh runs them all.
  *
  * With SHORT_LINK defined the links hold only 128 beats. Part 4 with packets sent twice then
@@ -594,7 +595,16 @@ initial begin
             // 1: nothing is overtaken, all wait. 2: many of all kinds. 3: also lost and damaged
             wr(TEST + 32'h64 + 32'(4*i), seed == 1 ? 32'h0000_FFFF : 32'h1000_1000);
             wr(TEST + 32'h6C + 32'(4*i), seed == 1 ? 32'h0018_0000 : 32'h001A_2000);
-            wr(TEST + 32'h8 + 32'(4*i), seed == 3 ? 32'h0400_0400 : 0);
+            wr(TEST + 32'h8 + 32'(4*i), seed == 3 || seed == 5 ? 32'h0400_0400 : 0);
+        end
+        if (seed == 4) for (int i = 0; i < 2; i++) begin
+            wr(TEST + 32'h64 + 32'(4*i), 0);
+            wr(TEST + 32'h6C + 32'(4*i), 0);
+        end
+        if (seed >= 4) for (int n = 0; n < 2; n++) begin
+            // reads up to 5 us, writes up to 2.5 us, some of both 41 us; link: 20 us
+            wr(TEST + 32'hD4 + 32'(4*n), 32'h0800_0C89);
+            wr(TEST + 32'hDC + 32'(4*n), 32'h000B_0100);
         end
         wr(TEST + 32'h10, 0);
         for (int n = 0; n < 2; n++) begin
@@ -649,7 +659,7 @@ initial begin
             rd_burst(TEST + 32'h20 + 32'(32*i), 8);
             $display("     link %0d: %0d packets, %0d lost, %0d damaged, %0d held back, %0d copied, %0d marked", i,
                 buf_r[0], buf_r[2], buf_r[3], buf_r[5], buf_r[6], buf_r[7]);
-            if (buf_r[5] == 0 || (seed != 1 && (buf_r[6] == 0 || buf_r[7] == 0))) fail("nothing happened on the link");
+            if (seed != 4 && (buf_r[5] == 0 || seed != 1 && (buf_r[6] == 0 || buf_r[7] == 0))) fail("nothing happened on the link");
             w = buf_r[7];
             rd(node(1-i) + 32'h82C, v);
             // copies count again, damaged ones too: they are inspected before the ICRC check
@@ -658,6 +668,12 @@ initial begin
             if (v != 0) fail($sformatf("failed QPs %h", v));
             rd(TEST + 32'h74 + 32'(4*i), v);
             $display("     link %0d: %0d more lost because it was full", i, v);
+            if (seed >= 4) begin
+                rd(TEST + 32'hE4 + 32'(4*i), v);
+                rd(TEST + 32'hEC + 32'(4*i), w);
+                $display("     host %0d: %0d stalls of the memory, %0d of the link to it", i, v, w);
+                if (v == 0 || w == 0) fail("nothing stopped");
+            end
         end
         $display("%-4s packets out of order, twice, late, marked (%0t)", errors == e0 ? "ok" : "FAIL", $realtime);
     end

@@ -438,6 +438,23 @@ with a margin of 0.105 ns.
 The clock of the wire comes from the same oscillator as the other clock, so this is not a full
 test of the clock crossings.
 
+### Slow host memory and stalls on the K7-480T
+
+The host memory of the loop test answered at once until now. It can now wait a random time before
+every read and write (up to 160 us), and sometimes stop for up to 10 ms. The link can stop too, also
+in the middle of a packet, here for up to 1.3 ms. The new part B3 of the card test uses this with
+all requests, all queues, SENDs, lost packets, Ethernet with and without PFC, and random requests.
+
+- No error was found in the RTL. One run had 5.3 million requests, 5,353 stalls of the memory and
+  61,150 of the link. All data was right, no QP failed, and the full speed came back afterwards.
+- Memory that only takes long, up to 20 us for every transfer, causes no dropped or repeated packets.
+- When the memory or the link stops for 1.3 ms, the receive side drops packets (counter 26) and they
+  are repeated: 2.5% of all packets with one stop of a memory per 450 requests, 4.2% with one stop
+  of the link per 120 requests.
+
+The memory does one read and one write at a time and in order, so this does not test answers out of
+order. That needs the PCIe DMA engine.
+
 ## Using it from software
 
 1. Set the local address (IPv4, IPv6 or both), the neighbor entries and, if wanted, the memory
@@ -538,7 +555,7 @@ and which frames go to the NIC core.
 card: its host memory, the link that loses packets, and work queues that are always full, with
 requests from both sides, long WRITEs mixed with READs, and packets out of order, sent twice
 and marked, the network blocks with other frames, slow receivers and PFC, and two full links that
-lose nothing. It takes about twelve minutes.
+lose nothing, slow memories and a link that stops. It takes about 15 minutes.
 
 On the K7-480T card itself, over JTAG:
 
@@ -564,6 +581,7 @@ This loads the FPGA only; the flash of the card stays as it is. The card needs a
 | `A7` | random requests, sizes, addresses and losses on 4 QPs from both sides, for `-minutes`. Only runs when it is named. |
 | `B1` | congestion control: marks, CNPs and the time between them, each step of the rate, speed on the link, all queues with marked and lost packets |
 | `B2` | packets out of order, sent twice and up to 0.3 ms late; also with lost, damaged and marked packets; random requests |
+| `B3` | slow host memory, memory that stops for up to 10 ms, link for up to 1.3 ms, also with lost packets, Ethernet and random requests; speed afterwards |
 | `B5` | Ethernet and the network blocks: VLAN, neighbors, frames of the NIC, wrong FCS, slow receivers with and without PFC, full load with PFC and packets sent twice, speed |
 
 A7 prints the seed of a round that fails; `-tests A7 -seed <n> -minutes 0` repeats it.
