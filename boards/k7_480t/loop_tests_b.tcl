@@ -449,7 +449,7 @@ proc check_net {what} {
 proc overflows {} { expr {[counter 0 18] + [counter 1 18]} }
 
 proc test_B5 {} {
-    set ::net_roce 0; set ::net_other 0
+    set ::net_roce 0; set ::net_other 0; set stall 0
     foreach {v vlan} {4 0  6 0  4 1  6 1} {
         section "IPv$v[expr {$vlan ? ", VLAN" : ""}]: all requests on all QPs, other frames at the same time" {
             net_up $v vlan $vlan nic 0
@@ -546,9 +546,10 @@ proc test_B5 {} {
         }
     }
 
-    # Copies together with flow control are not here: they can stop both sides for good, see
-    # "Known limits" in docs/RDMA.md.
-    foreach {v pfc copy hold loss} {4 1 0 0 0  6 1 0 0 0.01  4 1 0 0 0.05  4 0 0.1 0 0  6 0 0.05 0.05 0.01} {
+    # Packets sent twice together with flow control once stopped both sides for good. The core now
+    # drops received packets when it took none for a while.
+    foreach {v pfc copy hold loss} {4 1 0 0 0  6 1 0 0 0.01  4 1 0 0 0.05  4 0 0.1 0 0  6 0 0.05 0.05 0.01
+            4 1 0.1 0 0  6 1 0.05 0.05 0  4 1 0.05 0.05 0.01  6 1 0.2 0 0} {
         section "IPv$v, full load from both sides, flow control [expr {$pfc ? "on" : "off"}]: [expr {100*$copy}]% twice, [expr {100*$hold}]% held back, [expr {100*$loss}]% lost" {
             net_up $v obey $pfc pfc $pfc nic 40
             retry 15 100 400
@@ -560,7 +561,8 @@ proc test_B5 {} {
             set lost [overflows]
             check_net "full load"
             if {$pfc} { expect "frames lost" $lost 0 }
+            incr stall [expr {[counter 0 26] + [counter 1 26]}]
         }
     }
-    puts "       $::net_roce RoCE frames, $::net_other other frames"
+    puts "       $::net_roce RoCE frames, $::net_other other frames, $stall packets dropped because the core took none"
 }

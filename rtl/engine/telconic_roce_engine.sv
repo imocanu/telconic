@@ -103,6 +103,7 @@ module telconic_roce_engine
     output wire logic                 stat_rq_no_buf,
     output wire logic                 stat_rx_unsupported,
     output wire logic                 stat_rq_len_err,
+    output wire logic                 stat_rx_stall_drop,
     output wire logic                 stat_qp_failed
 );
 
@@ -162,6 +163,7 @@ bridge_inst (
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
     .stat_rq_len_err(stat_rq_len_err),
+    .stat_rx_stall_drop(stat_rx_stall_drop),
     .stat_qp_failed(stat_qp_failed)
 );
 
@@ -270,6 +272,7 @@ assign stat_rq_post_refused = s_rq_valid;
 assign stat_rq_no_buf = 1'b0;
 assign stat_rx_unsupported = 1'b0;
 assign stat_rq_len_err = 1'b0;
+assign stat_rx_stall_drop = 1'b0;
 assign stat_qp_failed = 1'b0;
 assign qp_err = '0;
 

@@ -251,6 +251,7 @@ module telconic_rdma_regs #(
     input  wire logic                 stat_rx_unsupported,
     input  wire logic                 stat_rq_len_err,
     input  wire logic                 stat_qp_failed,
+    input  wire logic                 stat_rx_stall_drop,
     input  wire logic                 stat_cq_lost,
     input  wire logic [1:0]           stat_wq_err
 );
@@ -400,7 +401,7 @@ cq_fifo_inst (
 // Counters
 // ---------------------------------------------------------------------------
 
-localparam int CNT_N = 26;
+localparam int CNT_N = 27;
 
 // event counters (index into the counter map)
 logic [31:0] ev_cnt_reg[CNT_N];
@@ -429,6 +430,7 @@ always_comb begin
     ev_inc[23] = stat_qp_failed;
     ev_inc[24] = stat_cq_lost;
     ev_inc[25] = |stat_wq_err;
+    ev_inc[26] = stat_rx_stall_drop;
 end
 
 always_ff @(posedge clk) begin

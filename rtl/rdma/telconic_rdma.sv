@@ -171,6 +171,7 @@ logic        stat_ce_rx, stat_cnp_tx, stat_cnp_rx, stat_cnp_suppressed, stat_pac
 logic        stat_mr_rd_violation, stat_mr_wr_violation;
 logic        stat_rq_post_refused, stat_rq_no_buf, stat_rx_unsupported, stat_rq_len_err;
 logic        stat_qp_failed;
+logic        stat_rx_stall_drop;
 
 retry_cfg_t  retry_cfg;
 logic [2**CORE_QP_W-1:0] qp_err;
@@ -262,6 +263,7 @@ regs_inst (
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
     .stat_rq_len_err(stat_rq_len_err),
+    .stat_rx_stall_drop(stat_rx_stall_drop),
     .stat_qp_failed(stat_qp_failed),
     .stat_cq_lost(stat_cq_lost),
     .stat_wq_err(stat_wq_err)
@@ -752,6 +754,7 @@ engine_inst (
     .stat_rq_no_buf(stat_rq_no_buf),
     .stat_rx_unsupported(stat_rx_unsupported),
     .stat_rq_len_err(stat_rq_len_err),
+    .stat_rx_stall_drop(stat_rx_stall_drop),
     .stat_qp_failed(stat_qp_failed)
 );
 
