@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
-# Tests B1, B2 and B5 of the loop test on the K7-480T card, see loop_test.tcl. They use the
+# Tests B1, B2, B3 and B5 of the loop test on the K7-480T card, see loop_test.tcl. They use the
 # helpers of loop_tests_a.tcl.
 
 # --- link ------------------------------------------------------------------------
@@ -8,7 +8,6 @@
 # Probabilities for both directions: hold a packet back, send a copy later; both leave after
 # up to 2**delay_log2 cycles. Mark a packet (ECN).
 # full 1: a full link loses packets, like Ethernet without flow control; 0: the sender waits.
-# Waiting on both sides can stop both for good, see "Known limits" in docs/RDMA.md.
 array set late_cfg {hold 0 copy 0 delay 0 mark0 0 mark1 0 full 0}
 proc late_write {} {
     foreach i {0 1} {
@@ -181,11 +180,12 @@ proc test_B1 {} {
         cc 0 k 65535
         lassign [cc_state 0 1] rc rt a
         if {$a > 256} { fail "alpha is still $a" }
-        # the timer for the rate may have run out
-        set s [model_cnp [list $rc $rt $a]]
+        # the timer for the rate (65 ms) may have run out before the read, or after it
+        set s [lrange [model_cnp [list $rc $rt $a]] 0 1]
+        set late [lrange [model_cnp [lrange [model_up [list $rc $rt $a 0 0] timer 25000 40 100 5] 0 2]] 0 1]
         one_cnp 1
         lassign [cc_state 0 1] rc2 rt2 a2
-        expect "rate after a CNP with alpha $a" "$rc2 $rt2" [lrange $s 0 1]
+        if {[list $rc2 $rt2] ni [list $s $late]} { fail "rate after a CNP with alpha $a: $rc2 $rt2, expected $s or $late" }
         if {$a2 < $a + 3 || $a2 > $a + 4} { fail "alpha went from $a to $a2" }
     }
 
@@ -389,6 +389,136 @@ proc test_B2 {} {
         }
     }
     puts "       $::soak_requests requests, $::soak_held packets held back, $::soak_copied sent twice, $::soak_full lost on a full link"
+}
+
+# --- B3: slow host memory, a link that stops ----------------------------------------------
+
+# Memory of both hosts: every read waits less than 2**rd cycles, every write less than 2**wr
+# (0: no wait); with the probability p a transfer waits 2**stall cycles instead.
+proc slow_memory {rd wr {p 0} {stall 0}} {
+    foreach n {0 1} { slow_memory_of $n $rd $wr $p $stall }
+}
+proc slow_memory_of {n rd wr {p 0} {stall 0}} {
+    wr [expr {$::TEST + 0xd4 + 4*$n}] [expr {int(ceil(65535*$p)) << 16 | $stall << 8 | $wr << 4 | $rd}]
+}
+# both directions stop for 2**stall cycles, after a beat with the probability p
+proc link_stops {p stall} {
+    foreach n {0 1} { wr [expr {$::TEST + 0xdc + 4*$n}] [expr {$stall << 16 | int(ceil(65535*$p))}] }
+}
+# {stalls of memory 0 and 1, of the link to 0 and 1}
+proc stalls {} { rd [expr {$::TEST + 0xe4}] 4 }
+proc check_stalls {what memory link} {
+    lassign [stalls] a b c d
+    if {$memory && (!$a || !$b) || $link && (!$c || !$d)} { fail "$what: stalls $a $b, link $c $d" }
+    incr ::soak_mem [expr {$a + $b}]
+    incr ::soak_link [expr {$c + $d}]
+    incr ::soak_taken [expr {[counter 0 26] + [counter 1 26]}]
+}
+
+proc test_B3 {} {
+    foreach v {packets lost requests mem link taken} { set ::soak_$v 0 }
+    # up to 2.5, 20 and 160 us
+    foreach {v rd wr} {4 8 8  6 11 11  4 14 14  6 14 0  4 0 14} {
+        section "IPv$v, all requests: reads wait < 2^$rd cycles, writes < 2^$wr" {
+            start_up $v; late_off
+            retry 15 4000 16000
+            slow_memory $rd $wr
+            foreach qp {1 2 3 4} { works "slow memory" $qp }
+            foreach n {0 1} {
+                set o [expr {1 - $n}]
+                foreach {op len imm} {WRITE_IMM 0 0x1234  SEND_IMM 5000 0xabcdef01  SEND 0 0  WRITE_IMM 5000 7} {
+                    post_recv $o 2 $::WDST 5000
+                    post $n $op 2 $::SRC [expr {$op eq "WRITE_IMM" ? $::WDST : 0}] $len $imm
+                    expect_recv "slow memory: $op" $o 2 $len $imm
+                    expect_cq "slow memory: $op" $n 2
+                }
+            }
+            expect_quiet "slow memory"
+        }
+    }
+
+    # rd wr, stalls of the memory (probability, log2), of the link, loss
+    foreach {v rd wr p stall lp lstall loss what} {
+        4  8  8 0     0  0      0  0    "slow memory"
+        6 11 11 0     0  0      0  0    "slower memory"
+        4  8  8 0     0  0      0  0.01 "slow memory, 1% lost and damaged"
+        6  6  6 0.001 17 0      0  0    "the memory stops for 1.3 ms"
+        4  6  6 0.001 17 0      0  0.01 "the memory stops for 1.3 ms, 1% lost and damaged"
+        6  0  0 0.0002 20 0     0  0    "the memory stops for 10 ms"
+        4  0  0 0     0  0.001  10 0    "the link stops for 10 us"
+        6  0  0 0     0  0.0001 17 0    "the link stops for 1.3 ms"
+        4  8  8 0.001 15 0.0005 13 0.01 "all of it"
+    } {
+        section "IPv$v, all queues: $what" {
+            start_up $v; late_off
+            retry 15 400 4000
+            start_rings
+            link_clear
+            loss $loss $loss
+            slow_memory $rd $wr $p $stall
+            link_stops $lp $lstall
+            incr ::soak_requests [run_rings $what 4 [expr {3000 + $v}] 1]
+            check_stalls $what [expr {$p > 0}] [expr {$lp > 0}]
+            # nothing stays slow
+            loss 0 0; slow_memory 0 0; link_stops 0 0
+            foreach qp {1 2 3 4} { works "fast again" $qp }
+        }
+    }
+    foreach v {4 6} {
+        section "IPv$v, SENDs in both directions: slow memory that stops, link that stops, 1% lost" {
+            start_up $v; late_off
+            retry 15 400 4000
+            loss 0.01 0.01
+            slow_memory 8 8 0.001 15
+            link_stops 0.0005 13
+            send_rings 5 [expr {50 + $v}]
+            check_stalls "SENDs" 1 1
+        }
+    }
+    # flow control has to hold back what the slow side cannot take
+    foreach {v pfc} {4 1  6 1  4 0} {
+        section "IPv$v, Ethernet with flow control [expr {$pfc ? "on" : "off"}]: one memory slow and stops, 5% twice" {
+            net_up $v obey $pfc pfc $pfc nic 40
+            retry 15 400 4000
+            start_rings
+            slow_memory_of 0 9 9 0.001 16
+            array set ::late_cfg {hold 0 copy 0.05 delay 9 full 0}
+            late_write
+            incr ::soak_requests [run_rings "Ethernet" 4 [expr {3100 + $v}] 1]
+            check_net "Ethernet"
+            lassign [stalls] a b
+            if {!$a || $b} { fail "stalls $a $b" }
+            incr ::soak_mem $a
+            incr ::soak_taken [expr {[counter 0 26] + [counter 1 26]}]
+        }
+    }
+    section "random requests, everything at random" {
+        for {set k 0} {$k < 10} {incr k} {
+            set seed [expr {$::seed0 + 6000 + $k}]
+            set e0 $::errors
+            random_round $seed 1500 {
+                late_off
+                retry 15 400 4000
+                slow_memory [rand_to 10] [rand_to 10] [lindex {0 0.0005 0.002} [rand_to 2]] [expr {8 + [rand_to 8]}]
+                link_stops [lindex {0 0.0002 0.001} [rand_to 2]] [expr {5 + [rand_to 9]}]
+                disorder [lindex {0 0.01 0.05} [rand_to 2]] [lindex {0 0.01 0.05} [rand_to 2]] [rand_to 12]
+            }
+            check_stalls "random" 0 0
+            if {$::errors > $e0} { puts "       (seed $seed)" }
+        }
+    }
+    section "speed of WRITEs afterwards" {
+        start_up 4
+        ring 0 1 WRITE 0 4096 4
+        fill 0 $::SRC 16384 78
+        link_clear
+        wr [node 0 0x102c] 1024
+        completion "speed" 0 1
+        check "speed" 1 $::WDST 16384 78
+        set gbit [expr {1024*4096*8.0*$::mhz/[lindex [link_stat 0] 4]/1000}]
+        if {$gbit < 12} { fail "only [format %.1f $gbit] Gbit/s" }
+    }
+    puts "       $::soak_requests requests, $::soak_mem stalls of the memory, $::soak_link of the link, $::soak_taken packets dropped because the core took none"
 }
 
 # --- B5: Ethernet and the network blocks ------------------------------------------------------

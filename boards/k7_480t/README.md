@@ -17,7 +17,7 @@ each other inside the FPGA, controlled over JTAG.
 | `loop_net.tcl` | clock crossings of the test network |
 | `loop_test.tcl` | the test, for Vivado |
 | `loop_tests_a.tcl` | its parts A1 to A7 |
-| `loop_tests_b.tcl` | its parts B1, B2 and B5 |
+| `loop_tests_b.tcl` | its parts B1, B2, B3 and B5 |
 
 [docs/RDMA.md](../../docs/RDMA.md#tests) shows how to build and run it. LEDs: red error, green
 clock, yellow traffic.
